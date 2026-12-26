@@ -7,6 +7,11 @@ import { IoAddOutline, IoArrowBack, IoClose, IoExtensionPuzzle } from "react-ico
 import { useErrorHandler } from "../src/errorContext";
 import { useTranslation } from "../src/i18n";
 import {TbWorldWww} from "react-icons/tb";
+import gmailBanner from "../src/assets/images/gmailbanner.png";
+import spotifybanner from "../src/assets/images/spotbanner.jpg";
+import higgsfieldbanner from "../src/assets/images/higgsbanner.webp";
+import freecadbanner from "../src/assets/images/freecadbanner.png";
+import gitbanner from "../src/assets/images/gitbanner.png";
 import {
   connectGmail,
   disconnectGmail,
@@ -431,7 +436,9 @@ export default function PluginsPanel({ isOpen = false, onClose = () => {}, inlin
     void freecadDisable().then(setFreecadState).catch(() => undefined);
   };
 
-  const content = view === "picker" ? (    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 w-full items-start">
+  const content = view === "picker" ? (   
+     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 w-full items-start">
+      
       {/* <p className="m-0 mb-1 text-[11px] leading-4 text-[var(--text-muted)]">
         //{t("plugins.eachUnlocks")}
       </p> */}
@@ -733,12 +740,13 @@ interface GmailSetupProps {
 }
 
 const GMAIL_INPUT =
-  "w-full rounded-md border border-(--border) bg-(--fill-1) px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none";
+  "w-full rounded-md bg-(--fill-1) px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none";
 
 interface GitHubSetupProps { token: string; setToken: (v: string) => void; user: string | null; error: string; busy: boolean; onConnect: () => void; onDisconnect: () => void; }
 
 function GitHubSetup(p: GitHubSetupProps) {
   return <div className="flex flex-col gap-3">
+    <img src = {gitbanner} className = "my-3 rounded-lg"/>
     <p className="m-0 text-[11px] leading-4 text-[var(--text-muted)]">Create a fine-grained token in GitHub Settings → Developer settings. Grant read access to repository metadata and issues; grant write access to issues only if you want the agent to create issues.</p>
     {p.user ? <div className="flex items-center gap-2 rounded-md border border-(--border) bg-(--fill-1) px-3 py-2.5"><span className="flex-1 text-[12px]">Connected as {p.user}</span><button onClick={p.onDisconnect}>{"Disconnect"}</button></div> : <><label className="flex flex-col gap-1"><span className="text-[11px]">Personal access token</span><input type="password" value={p.token} onChange={e => p.setToken(e.target.value)} className={GMAIL_INPUT} placeholder="github_pat_…" autoComplete="off" /></label><button onClick={p.onConnect} disabled={p.busy} className="rounded-md bg-(--fill-2) px-3 py-1.5 disabled:opacity-50">{p.busy ? "Connecting…" : "Connect GitHub"}</button></>}
     {p.error && <div className="text-[11px] text-[var(--danger)]">{p.error}</div>}
@@ -763,7 +771,9 @@ function FreeCadSetup(p: FreeCadSetupProps) {
   const version = p.status?.addonVersion ? ` v${p.status.addonVersion}` : "";
   return (
     <div className="flex flex-col gap-3">
+      <img src = {freecadbanner} className = "my-3 rounded-lg"/>
       <p className="m-0 text-[11px] leading-4 text-[var(--text-muted)]">
+      
         {t("plugins.freecadIntro")}
       </p>
 
@@ -895,9 +905,13 @@ function GmailSetup(p: GmailSetupProps) {
       ) : (
         <>
           <p className="m-0 text-[11px] leading-4 text-[var(--text-muted)]">
+            <p>Gmail</p>
+            {/* Big banner image inside of the not connected instance in the gmail secion of the plugins*/}
+            <img src = {gmailBanner} className = "rounded-lg my-4"/>
             {t("plugins.gmailHelp")}
           </p>
           <label className="flex flex-col gap-1">
+
             <span className="text-[11px] font-medium text-[var(--text-secondary)]">
               {t("plugins.gmailAddress")}
             </span>
@@ -927,6 +941,8 @@ function GmailSetup(p: GmailSetupProps) {
           >
             {p.gmailBusy ? t("plugins.connecting") : t("plugins.connectGmailButton")}
           </button>
+          <img>
+          </img>
         </>
       )}
       {p.gmailError && (
@@ -990,6 +1006,7 @@ function SpotifySetup(p: SpotifySetupProps) {
       ) : (
         <>
           <p className="m-0 text-[11px] leading-4 text-[var(--text-muted)]">
+            <img src = {spotifybanner} className = "my-3 rounded-lg"/>
             {t("plugins.spotifyHelp")}
           </p>
           <label className="flex flex-col gap-1">
@@ -1031,6 +1048,7 @@ function HiggsfieldSetup(p: HiggsfieldSetupProps) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-3">
+      <img src= {higgsfieldbanner} className = "my-3 rounded-lg"/>
       <p className="m-0 text-[11px] leading-4 text-[var(--text-muted)]">
         {t("plugins.higgsfieldHelp")}{" "}
         <button
