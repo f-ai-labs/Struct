@@ -25,7 +25,7 @@ import {
 } from "react-icons/io5";
 import LoginModal from "./LoginModal";
 import AccountActivityGraph from "./AccountActivityGraph";
-import { TeamsProfileCard } from "../teamTabs/userprofile";
+import { TeamsFriendsCard, TeamsProfileCard } from "../teamTabs/userprofile";
 import { openExternalUrl } from "../lib/external";
 
 interface AccountSectionProps {
@@ -456,6 +456,10 @@ const AccountSection = memo(function AccountSection({
           avatarUrl={draft.avatarUrl}
           onOpenTeams={onOpenTeams}
         />
+      </div>
+
+      <div className="mt-3">
+        <TeamsFriendsCard />
       </div>
 
       {/* <GroupTitle>Profile</GroupTitle> */}

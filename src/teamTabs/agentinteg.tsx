@@ -74,6 +74,21 @@ export function threadToHistory(messages: ThreadMessage[]): Message[] {
   });
 }
 
+/** Reuse the same local compaction pipeline as the main chat loop: conserve,
+ *  then compact to the configured window. Returns [history, wasCompacted]. */
+export function compactThreadHistory(
+  history: Message[],
+  settings: AISettings,
+): [Message[], boolean] {
+  const conserved = conserveAgentHistory(history);
+  let working = conserved;
+  if (conserved !== history) working = conserved;
+  const limit = quickContextLimit(settings).limit;
+  const compaction = compactHistory(working, limit);
+  if (compaction.compacted) working = compaction.history;
+  return [working, conserved !== history || compaction.compacted];
+}
+
 export interface TeamAgentRunOptions {
   settings: AISettings;
   team: Team;

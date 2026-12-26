@@ -431,6 +431,19 @@ export async function createThread(teamId: string, title: string): Promise<ChatT
   };
 }
 
+export async function deleteThread(threadId: string): Promise<void> {
+  const sb = requireClient();
+  const { error } = await sb.from("chat_threads").delete().eq("id", threadId);
+  if (error) throw new Error(error.message);
+}
+
+/** Delete a whole team (owner only; cascades members, threads and messages). */
+export async function deleteTeam(teamId: string): Promise<void> {
+  const sb = requireClient();
+  const { error } = await sb.from("teams").delete().eq("id", teamId);
+  if (error) throw new Error(error.message);
+}
+
 /** Copy a thread (title + messages) into a new forked thread in the same team. */
 export async function forkThread(thread: ChatThread): Promise<ChatThread> {
   const sb = requireClient();
@@ -587,6 +600,13 @@ export async function toggleLike(messageId: string, currentlyLiked: boolean): Pr
     .insert({ message_id: messageId, user_id: me, kind: "like" });
   if (error && error.code !== "23505") throw new Error(error.message);
   return true;
+}
+
+/** Delete one of my own messages (replies cascade in the DB). */
+export async function deleteThreadMessage(messageId: string): Promise<void> {
+  const sb = requireClient();
+  const { error } = await sb.from("thread_messages").delete().eq("id", messageId);
+  if (error) throw new Error(error.message);
 }
 
 /**

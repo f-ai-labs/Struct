@@ -1843,7 +1843,7 @@ const STYLE = `
   --aic-submit-ready-ink: var(--bg-base);
   --aic-chip-bg: var(--fill-1);
   --aic-chip-border: var(--border);
-  --aic-spark: #25f00a;
+  --aic-spark: var(--accent);
   --aic-shadow: 0 28px 40px -17px rgba(0, 0, 0, 1);
 }
 
@@ -1916,7 +1916,7 @@ const STYLE = `
   height: 34px;
   border-radius: 9999px;
   background: var(--aic-pill);
-  border: 2px solid var(--aic-pill-border);
+  // border: 2px solid var(--aic-pill-border);
   color: var(--aic-ink);
   font-family: inherit;
   display: inline-flex;
@@ -2031,7 +2031,6 @@ const STYLE = `
   width: 104px;
   padding: 0 12px 0 9px;
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
@@ -2053,13 +2052,11 @@ const STYLE = `
 
 .aic-record-btn.recording {
   background: color-mix(in srgb, var(--danger) 16%, transparent);
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--danger);
 }
 
 .aic-record-btn.transcribing {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 29%, transparent);
   color: var(--accent);
   cursor: progress;
   /* "Transcribing" is longer than the idle timer. */

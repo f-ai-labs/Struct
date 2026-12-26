@@ -14,12 +14,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   IoArrowBack,
   IoChatbubbleOutline,
+  IoChevronDownOutline,
   IoGitBranchOutline,
   IoHeart,
   IoHeartOutline,
+  IoTrashOutline,
 } from "react-icons/io5";
 import type { AISettings } from "../types";
 import {
+  deleteThreadMessage,
   forkThread,
   listThreadMessages,
   postThreadMessage,
@@ -27,12 +30,21 @@ import {
   toggleLike,
   type ChatThread as ChatThreadT,
   type Team,
+  type TeamMember,
   type ThreadMessage,
 } from "./assis";
 import { runTeamAgentReply, targetsAgent } from "./agentinteg";
 import AgenticActivity from "../components/AgenticActivity";
 import type { AgenticActivity as AgenticActivityType } from "../agentic";
 import ThinkingIndicator from "../../components/ThinkingIndicator";
+import { Bubble, BubbleContent } from "../components/ui/c-message-3-utils/bubble";
+import {
+  Message,
+  MessageContent,
+  MessageFooter,
+  MessageHeader,
+  MessageMetaDot,
+} from "../components/ui/c-message-3-utils/message";
 
 interface Props {
   team: Team;
@@ -43,21 +55,33 @@ interface Props {
   onBack: () => void;
   onForkCreated: (fork: ChatThreadT) => void;
   onThreadUpdated: () => void;
-  onOpenProfile?: (p: { id: string; displayName: string; email: null; avatarUrl: null }) => void;
+  onOpenProfile?: (p: { id: string; displayName: string; email: string | null; avatarUrl: string | null }) => void;
   onOpenAgentProfile?: () => void;
-}
-
-function timeLabel(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  onActivity?: (activity: import("../agentic").AgenticActivity) => void;
+  onApproval?: (activity: import("../agentic").AgenticActivity) => Promise<boolean>;
+  /** Team roster for the topbar members dropdown (includes agent separately). */
+  members?: TeamMember[];
+  canManageMembers?: boolean;
+  onInviteMember?: (email: string) => Promise<void>;
+  onRemoveMember?: (member: TeamMember) => void;
 }
 
 function initials(name: string): string {
-  return name
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? "")
-    .join("") || "?";
+  return (
+    name
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() ?? "")
+      .join("") || "?"
+  );
+}
+
+/** Short clock time for message header/footer metadata (e.g. "09:38"). */
+function shortTimeLabel(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? ""
+    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 const mergeById = (prev: ThreadMessage[], next: ThreadMessage[]): ThreadMessage[] => {
@@ -66,11 +90,7 @@ const mergeById = (prev: ThreadMessage[], next: ThreadMessage[]): ThreadMessage[
   return [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 };
 
-const dottedCanvasStyle = {
-  backgroundColor: "var(--fill-0)",
-  backgroundImage: "radial-gradient(circle, rgba(255,255,255,0.12) 1px, transparent 1.25px)",
-  backgroundSize: "18px 18px",
-};
+
 
 export default function ChatThread({
   team,
@@ -83,6 +103,10 @@ export default function ChatThread({
   onThreadUpdated,
   onOpenProfile,
   onOpenAgentProfile,
+  members = [],
+  canManageMembers = false,
+  onInviteMember,
+  onRemoveMember,
 }: Props) {
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -92,6 +116,9 @@ export default function ChatThread({
   const [replyTo, setReplyTo] = useState<ThreadMessage | null>(null);
   const [replyChatRoot, setReplyChatRoot] = useState<ThreadMessage | null>(null);
   const [agentBusy, setAgentBusy] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [confirmDeleteMessageId, setConfirmDeleteMessageId] = useState<string | null>(null);
   const [agentActivities, setAgentActivities] = useState<AgenticActivityType[]>([]);
   const [pendingAgentActivity, setPendingAgentActivity] = useState<AgenticActivityType | null>(null);
   const agentApprovalRef = useRef<(approved: boolean) => void>(() => undefined);
@@ -181,6 +208,28 @@ export default function ChatThread({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       void reload();
+    }
+  };
+
+  const handleDeleteMessage = async (message: ThreadMessage) => {
+    if (confirmDeleteMessageId !== message.id) {
+      setConfirmDeleteMessageId(message.id);
+      window.setTimeout(
+        () => setConfirmDeleteMessageId((prev) => (prev === message.id ? null : prev)),
+        3500,
+      );
+      return;
+    }
+    setConfirmDeleteMessageId(null);
+    try {
+      await deleteThreadMessage(message.id);
+      if (replyTo?.id === message.id) setReplyTo(null);
+      if (replyChatRoot?.id === message.id) setReplyChatRoot(null);
+      // Replies cascade in the DB — a reload keeps local state honest.
+      await reload();
+      onThreadUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -309,31 +358,27 @@ export default function ChatThread({
           ? onOpenProfile?.({ id: message.authorId, displayName: authorName, email: null, avatarUrl: null })
           : undefined;
     return (
-      <div key={message.id} className={isReply ? "ml-11 border-l border-(--border) rounded-lg pl-3" : ""}>
-        <div className={`flex gap-2.5 py-2 ${own ? "flex-row-reverse" : ""}`}>
-          <button
-            type="button"
-            onClick={openAuthor}
-            aria-label={`${authorName}'s profile`}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-(--fill-2) text-[11px] font-bold text-[var(--text-primary)] ring-1 ring-(--border)"
-          >
-            {initials(authorName)}
-          </button>
-          <div className={`min-w-0 max-w-[78%] ${own ? "text-right" : ""}`}>
+      <div key={message.id} className={`group ${isReply ? "ml-3 border-l border-(--border) pl-4" : ""}`}>
+        <div className="py-1">
+          <Message align={own ? "end" : "start"} className="min-w-0 flex-1">
+            <MessageContent>
             {!own && (
-              <div className="mb-0.5 flex flex-wrap items-baseline gap-x-2 text-[12px]">
+              <MessageHeader className="gap-1.5 text-[var(--text-secondary)]">
                 <button
                   type="button"
                   onClick={openAuthor}
-                  className="font-semibold text-[var(--text-primary)] hover:underline"
+                  className="font-medium hover:underline"
                 >
                   {authorName}
                 </button>
-                <span className="text-[var(--text-muted)]">{timeLabel(message.createdAt)}</span>
+                <MessageMetaDot />
+                <span className="font-normal tabular-nums text-[var(--text-muted)]">
+                  {shortTimeLabel(message.createdAt)}
+                </span>
                 {message.targetAgent && (
                   <span className="text-[11px] font-medium text-[var(--accent)]">@{team.agentName.split(/\s+/)[0]}</span>
                 )}
-              </div>
+              </MessageHeader>
             )}
             <div className="relative inline-block max-w-full" onDoubleClick={() => handleDoubleTapLike(message)} title="">
               {message.replyKind === "normal" && message.replyToId && (
@@ -353,17 +398,11 @@ export default function ChatThread({
                   })()}
                 </div>
               )}
-              <p
-                className={`whitespace-pre-wrap rounded-2xl px-3.5 py-2 text-left text-[13.5px] leading-relaxed ${
-                  own
-                    ? "rounded-br-md bg-white text-black"
-                    : "rounded-bl-md bg-(--fill-2) text-[var(--text-primary)]"
-                }`}
-              >
-                {message.content}
-              </p>
+              <Bubble variant={own ? "default" : "muted"}>
+                <BubbleContent>{message.content}</BubbleContent>
+              </Bubble>
               {burstId === message.id && (
-                <IoHeart size={44} className="pointer-events-none absolute inset-0 m-auto animate-bounce text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.45)]" />
+                <IoHeart size={44} className="pointer-events-none absolute inset-0 m-auto animate-bounce text-[var(--danger)] drop-shadow-[0_2px_10px_rgba(0,0,0,0.45)]" />
               )}
               {message.likeCount > 0 && (
                 <button
@@ -378,7 +417,14 @@ export default function ChatThread({
                 </button>
               )}
             </div>
-            <div className={`mt-1 flex items-center gap-4 text-[11.5px] text-[var(--text-muted)] ${own ? "justify-end" : ""}`}>
+            {own && (
+              <MessageFooter className="gap-1.5">
+                <span>Sent</span>
+                <MessageMetaDot />
+                <span className="tabular-nums">{shortTimeLabel(message.createdAt)}</span>
+              </MessageFooter>
+            )}
+            <div className={`mt-0.5 flex h-7 items-center gap-4 text-[11.5px] text-[var(--text-muted)] opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 ${own ? "justify-end" : ""}`}>
               <button
                 type="button"
                 onClick={() => void handleToggleLike(message)}
@@ -422,9 +468,27 @@ export default function ChatThread({
                   <IoGitBranchOutline size={15} />
                 </button>
               )}
-              {own && <span>{timeLabel(message.createdAt)}</span>}
+              {own && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteMessage(message)}
+                    title={confirmDeleteMessageId === message.id ? "Click again to delete" : "Delete message"}
+                    aria-label={confirmDeleteMessageId === message.id ? "Confirm delete message" : "Delete message"}
+                    className={`flex h-7 items-center justify-center gap-1 rounded-md px-1.5 transition ${
+                      confirmDeleteMessageId === message.id
+                        ? "bg-[var(--danger)] font-semibold text-white"
+                        : "hover:text-[var(--danger)]"
+                    }`}
+                  >
+                    <IoTrashOutline size={14} />
+                    {confirmDeleteMessageId === message.id ? "Delete?" : null}
+                  </button>
+                </>
+              )}
             </div>
-          </div>
+            </MessageContent>
+          </Message>
         </div>
       </div>
     );
@@ -437,11 +501,8 @@ export default function ChatThread({
   const activeReplyChildren = activeReplyRoot ? (childrenByParent.get(activeReplyRoot.id) ?? []) : [];
 
   return (
-    <div
-      className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl"
-      style={dottedCanvasStyle}
-    >
-      <div className="flex items-center gap-2 rounded-t-2xl bg-(--fill-0)/75 px-4 py-2.5 backdrop-blur-md">
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex items-center gap-2 border-b border-(--border) px-5 py-3">
         <button
           type="button"
           onClick={() => {
@@ -459,7 +520,7 @@ export default function ChatThread({
           <IoArrowBack size={15} />
         </button>
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+          <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
             {activeReplyRoot ? "Replies" : thread.title}
           </h3>
           <p className="truncate text-[11px] text-[var(--text-muted)]">
@@ -467,6 +528,119 @@ export default function ChatThread({
               ? `${activeReplyRoot.authorName} · ${thread.title}`
               : `${team.name} · @${team.agentName.split(/\s+/)[0]} is in this chat — tag them to ask${thread.forkedFrom ? " · fork" : ""}`}
           </p>
+        </div>
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setMembersOpen((v) => !v)}
+            aria-expanded={membersOpen}
+            aria-haspopup="menu"
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-(--fill-1) hover:text-[var(--text-primary)]"
+            title="Team members"
+          >
+            Members · {members.length + 1}
+            <IoChevronDownOutline size={14} className={`transition-transform ${membersOpen ? "rotate-180" : ""}`} />
+          </button>
+          {membersOpen && (
+            <>
+              <button
+                type="button"
+                aria-label="Close members"
+                onClick={() => setMembersOpen(false)}
+                className="fixed inset-0 z-30 cursor-default"
+              />
+              <div className="absolute right-0 top-full z-40 mt-2 max-h-96 w-72 overflow-y-auto rounded-2xl border border-(--border) bg-[var(--bg-elevated)] p-1.5 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMembersOpen(false);
+                    onOpenAgentProfile?.();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition hover:bg-(--fill-1)"
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-(--fill-2) text-[11px] font-bold text-[var(--text-primary)]">
+                    {initials(team.agentName)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[12.5px] font-semibold text-[var(--text-primary)]">{team.agentName}</span>
+                    <span className="block truncate text-[10.5px] text-[var(--text-muted)]">Agent · @{team.agentName.split(/\s+/)[0]}</span>
+                  </span>
+                </button>
+                <div className="mx-2 my-1 border-t border-(--border)" />
+                {members.map((member) => (
+                  <div key={member.id} className="flex items-center gap-1 rounded-xl px-2 py-1 transition hover:bg-(--fill-1)">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMembersOpen(false);
+                        onOpenProfile?.({ id: member.id, displayName: member.displayName, email: member.email, avatarUrl: member.avatarUrl });
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      title={`${member.displayName}'s profile`}
+                    >
+                      {member.avatarUrl?.trim() ? (
+                        <img src={member.avatarUrl} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" />
+                      ) : (
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-(--fill-2) text-[11px] font-bold text-[var(--text-primary)]">
+                          {initials(member.displayName)}
+                        </span>
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {member.displayName}
+                          {member.id === currentUserId ? " (you)" : ""}
+                        </span>
+                        <span className="block truncate text-[10.5px] text-[var(--text-muted)]">{member.role}</span>
+                      </span>
+                    </button>
+                    {canManageMembers && member.id !== currentUserId && onRemoveMember && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveMember(member)}
+                        aria-label={`Remove ${member.displayName}`}
+                        title="Remove member"
+                        className="shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-(--fill-2) hover:text-[var(--danger)]"
+                      >
+                        <IoTrashOutline size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {canManageMembers && onInviteMember && (
+                  <div className="mt-1 flex gap-1.5 border-t border-(--border) p-1.5 pt-2.5">
+                    <input
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        const email = inviteEmail.trim();
+                        if (!email) return;
+                        setInviteEmail("");
+                        setMembersOpen(false);
+                        void onInviteMember(email);
+                      }}
+                      placeholder="Invite by email"
+                      aria-label="Invite by email"
+                      className="min-w-0 flex-1 rounded-lg bg-(--fill-2) px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const email = inviteEmail.trim();
+                        if (!email) return;
+                        setInviteEmail("");
+                        setMembersOpen(false);
+                        void onInviteMember(email);
+                      }}
+                      className="shrink-0 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--on-accent)] transition hover:opacity-90"
+                    >
+                      Add
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
         {!activeReplyRoot && (
           <button
@@ -480,11 +654,11 @@ export default function ChatThread({
         )}
       </div>
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+        <div className="flex w-full flex-col gap-5">
           {activeReplyRoot && (
             <>
-              <div className="mb-2 rounded-2xl bg-(--fill-1)/90 px-4 py-3">
+              <div className="mb-2 rounded-2xl bg-(--fill-1)/90 px-5 py-4">
                 <p className="text-[11.5px] font-semibold text-[var(--text-primary)]">{activeReplyRoot.authorName}</p>
                 <p className="mt-1 whitespace-pre-wrap text-[13.5px] leading-relaxed text-[var(--text-primary)]">
                   {activeReplyRoot.content}
@@ -559,8 +733,8 @@ export default function ChatThread({
         </div>
       </div>
 
-      <div className="rounded-b-2xl bg-(--fill-0)/75 px-4 py-3 backdrop-blur-md">
-        <div className="mx-auto w-full max-w-3xl">
+      <div className="border-t border-(--border) px-5 py-3.5 sm:px-6">
+        <div className="w-full">
           {error && (
             <p className="mb-2 rounded-lg bg-(--fill-1) px-3 py-2 text-[11.5px] text-[var(--danger)]">{error}</p>
           )}
@@ -581,7 +755,7 @@ export default function ChatThread({
           {!currentUserId && (
             <p className="mb-2 text-[11.5px] text-[var(--text-muted)]">Sign in to post in this thread.</p>
           )}
-          <div className="flex items-center gap-1 rounded-full border border-(--border) bg-(--fill-1) py-1 pl-4 pr-1">
+          <div className="flex items-center gap-1.5 rounded-2xl border border-(--border) bg-(--fill-1) px-2 py-1.5 pl-4 transition focus-within:border-(--border-strong)">
             <textarea
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
@@ -597,7 +771,7 @@ export default function ChatThread({
                   ? `Reply to ${activeReplyRoot.authorName}…`
                   : `Message ${team.name}… tag @${team.agentName.split(/\s+/)[0]} to ask them`
               }
-              className="max-h-28 min-h-0 flex-1 resize-none bg-transparent py-1 text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]"
+              className="max-h-36 min-h-0 flex-1 resize-none bg-transparent py-1.5 text-[14.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]"
             />
             <button
               type="button"
@@ -606,7 +780,7 @@ export default function ChatThread({
               title={`Send this message to ${team.agentName}`}
               className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
                 askAgent
-                  ? "bg-white text-black"
+                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
                   : "text-[var(--text-secondary)] hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               }`}
             >

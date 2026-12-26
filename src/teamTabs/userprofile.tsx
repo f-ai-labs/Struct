@@ -17,7 +17,12 @@ import AccountActivityGraph from "../components/AccountActivityGraph";
 import {
   getProfileById,
   getProfileStats,
+  listFriendships,
   listUserTeams,
+  respondFriendRequest,
+  searchProfiles,
+  sendFriendRequest,
+  type FriendRequest,
   type ProfileStats,
   type TeamProfile,
 } from "./assis";
@@ -141,7 +146,7 @@ export function UserProfileSheet({
 
   return (
     <div
-      className="fixed inset-0 z-[120] flex items-end justify-center bg-black/55 p-3 sm:items-center"
+      className="fixed inset-0 z-[120] flex items-end justify-center bg-[var(--scrim)] p-3 sm:items-center"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -232,7 +237,7 @@ export function UserProfileSheet({
                   onOpenTeams();
                   onClose();
                 }}
-                className="flex-1 rounded-xl bg-white px-4 py-2 text-[13px] font-semibold text-black transition hover:opacity-90"
+                className="flex-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--on-accent)] transition hover:opacity-90"
               >
                 Open Teams
               </button>
@@ -253,7 +258,7 @@ export function UserProfileSheet({
                   onAddFriend();
                   onClose();
                 }}
-                className="flex-1 rounded-xl bg-white px-4 py-2 text-[13px] font-semibold text-black transition hover:opacity-90"
+                className="flex-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--on-accent)] transition hover:opacity-90"
               >
                 Add friend
               </button>
@@ -320,7 +325,7 @@ export function TeamsProfileCard({
           <button
             type="button"
             onClick={onOpenTeams}
-            className="shrink-0 rounded-lg bg-white px-3 py-1.5 text-[11.5px] font-semibold text-black transition hover:opacity-90"
+            className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--on-accent)] transition hover:opacity-90"
           >
             Open Teams
           </button>
@@ -343,6 +348,235 @@ export function TeamsProfileCard({
       <p className="mt-2 text-center text-[11px] text-[var(--text-muted)]">
         This is the profile other people see when they click your name in Teams.
       </p>
+    </div>
+  );
+}
+
+/* ── Friends card for Settings → Account ──────────────────────────────── */
+
+const FRIEND_BTN =
+  "shrink-0 rounded-lg bg-(--fill-2) px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-(--fill-3) hover:text-[var(--text-primary)]";
+
+/**
+ * Friends management lives in Settings → Account (not the Teams panel):
+ * search people by name/email, send/accept friend requests, see your list.
+ */
+export function TeamsFriendsCard() {
+  const [friends, setFriends] = useState<TeamProfile[]>([]);
+  const [incoming, setIncoming] = useState<FriendRequest[]>([]);
+  const [outgoing, setOutgoing] = useState<FriendRequest[]>([]);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<TeamProfile[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const refresh = async () => {
+    try {
+      const data = await listFriendships();
+      setFriends(data.friends);
+      setIncoming(data.incoming);
+      setOutgoing(data.outgoing);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const data = await listFriendships();
+        if (!alive) return;
+        setFriends(data.friends);
+        setIncoming(data.incoming);
+        setOutgoing(data.outgoing);
+      } catch (err) {
+        if (alive) setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 1) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear stale results when the query empties
+      setResults([]);
+      setSearching(false);
+      return;
+    }
+    let alive = true;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void searchProfiles(q)
+        .then((found) => {
+          if (alive) setResults(found);
+        })
+        .catch(() => {
+          if (alive) setResults([]);
+        })
+        .finally(() => {
+          if (alive) setSearching(false);
+        });
+    }, 220);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
+  const act = async (fn: () => Promise<void>, success?: string) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      if (success) setNotice(success);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const personRow = (person: TeamProfile) => {
+    const alreadyFriend = friends.some((f) => f.id === person.id);
+    const requested = outgoing.some((r) => r.addressee.id === person.id);
+    const incomingRequest = incoming.find((r) => r.requester.id === person.id);
+    return (
+      <div key={person.id} className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5 transition hover:bg-(--fill-1)">
+        <Avatar name={person.displayName} size={32} src={person.avatarUrl} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">{person.displayName}</span>
+          {person.email && <span className="block truncate text-[10.5px] text-[var(--text-muted)]">{person.email}</span>}
+        </span>
+        {alreadyFriend ? (
+          <span className="shrink-0 px-2 text-[10.5px] font-medium text-[var(--text-muted)]">Friends</span>
+        ) : incomingRequest ? (
+          <button
+            type="button"
+            className={FRIEND_BTN}
+            onClick={() =>
+              void act(async () => {
+                await respondFriendRequest(incomingRequest.id, true);
+                await refresh();
+              }, `${person.displayName} is now your friend.`)
+            }
+          >
+            Accept
+          </button>
+        ) : requested ? (
+          <span className="shrink-0 px-2 text-[10.5px] font-medium text-[var(--text-muted)]">Requested</span>
+        ) : (
+          <button
+            type="button"
+            className={FRIEND_BTN}
+            onClick={() =>
+              void act(async () => {
+                await sendFriendRequest(person.id);
+                await refresh();
+              }, `Friend request sent to ${person.displayName}.`)
+            }
+          >
+            Add friend
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="overflow-hidden rounded-lg bg-(--fill-0) p-4">
+      <div className="flex items-center justify-between">
+        <p className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+          Friends{friends.length > 0 ? ` · ${friends.length}` : ""}
+        </p>
+      </div>
+      <input
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search people by name or email"
+        aria-label="Search people"
+        className="mt-3 h-9 w-full rounded-lg bg-(--fill-1) px-3 text-[12.5px] text-[var(--text-primary)] outline-none transition placeholder:text-[var(--text-faint)] focus:ring-1 focus:ring-(--border-strong)"
+      />
+      {error && <p className="mt-2 text-[11.5px] leading-snug text-[var(--danger)]">{error}</p>}
+      {notice && <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">{notice}</p>}
+
+      {query.trim().length >= 1 && (
+        <div className="mt-2">
+          {searching && results.length === 0 ? (
+            <p className="px-1.5 py-1 text-[11.5px] text-[var(--text-muted)]">Searching…</p>
+          ) : results.length === 0 ? (
+            <p className="px-1.5 py-1 text-[11.5px] text-[var(--text-muted)]">No people match “{query.trim()}”.</p>
+          ) : (
+            results.map(personRow)
+          )}
+        </div>
+      )}
+
+      {incoming.length > 0 && (
+        <div className="mt-4">
+          <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">Requests to you</p>
+          {incoming.map((request) => (
+            <div key={request.id} className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5 transition hover:bg-(--fill-1)">
+              <Avatar name={request.requester.displayName} size={32} src={request.requester.avatarUrl} />
+              <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                {request.requester.displayName}
+              </span>
+              <button
+                type="button"
+                className={FRIEND_BTN}
+                onClick={() =>
+                  void act(async () => {
+                    await respondFriendRequest(request.id, true);
+                    await refresh();
+                  }, "Friend added.")
+                }
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                className={FRIEND_BTN}
+                onClick={() =>
+                  void act(async () => {
+                    await respondFriendRequest(request.id, false);
+                    await refresh();
+                  })
+                }
+              >
+                Decline
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-3 flex flex-col">
+        {friends.length === 0 ? (
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+            No friends yet — search above to find people.
+          </p>
+        ) : (
+          friends.map((friend) => (
+            <div key={friend.id} className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5 transition hover:bg-(--fill-1)">
+              <Avatar name={friend.displayName} size={32} src={friend.avatarUrl} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">{friend.displayName}</span>
+                {friend.email && <span className="block truncate text-[10.5px] text-[var(--text-muted)]">{friend.email}</span>}
+              </span>
+              <span className="shrink-0 text-[10.5px] text-[var(--text-faint)]">Friend</span>
+            </div>
+          ))
+        )}
+      </div>
+
+      {outgoing.length > 0 && (
+        <p className="mt-3 text-[11px] text-[var(--text-muted)]">
+          Waiting on: {outgoing.map((r) => r.addressee.displayName).join(", ")}
+        </p>
+      )}
     </div>
   );
 }

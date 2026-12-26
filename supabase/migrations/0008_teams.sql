@@ -226,7 +226,10 @@ create policy "chat_threads_update_member" on public.chat_threads
 
 drop policy if exists "chat_threads_delete_creator" on public.chat_threads;
 create policy "chat_threads_delete_creator" on public.chat_threads
-  for delete using (auth.uid() = created_by);
+  for delete using (
+    auth.uid() = created_by
+    or exists (select 1 from public.teams t where t.id = team_id and t.owner_id = auth.uid())
+  );
 
 -- thread_messages
 drop policy if exists "thread_messages_select_member" on public.thread_messages;

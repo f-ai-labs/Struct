@@ -17,8 +17,8 @@
  * explanation instead of failing.
  */
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { IoAdd, IoChatbubbleOutline, IoMenuOutline, IoSearchOutline } from "react-icons/io5";
+import { memo, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { IoAdd, IoChatbubbleOutline, IoMenuOutline, IoSearchOutline, IoStar, IoStarOutline, IoTrashOutline } from "react-icons/io5";
 import type { AISettings } from "../types";
 import { getCurrentUser } from "../lib/auth";
 import { isSupabaseConfigured } from "../lib/supabase";
@@ -26,6 +26,8 @@ import {
   addTeamMember,
   createTeam,
   createThread,
+  deleteTeam,
+  deleteThread,
   findProfileByEmail,
   listFriendships,
   listMyTeams,
@@ -46,17 +48,11 @@ import { UserProfileSheet, type ProfileSheetTarget } from "./userprofile";
 
 const panelClass = "py-3";
 const headingClass =
-  "mb-2 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-[var(--text-muted)]";
+  "mb-2 text-[11px] font-medium text-[var(--text-muted)]";
 const inputClass =
   "w-full rounded-xl bg-(--fill-2) px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)] focus:border-(--border-strong)";
 const smallBtnClass =
   "shrink-0 rounded-lg bg-(--fill-2) px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-(--fill-3) hover:text-[var(--text-primary)]";
-
-const dottedCanvasStyle = {
-  backgroundColor: "var(--fill-0)",
-  backgroundImage: "radial-gradient(circle, rgba(255,255,255,0.12) 1px, transparent 1.25px)",
-  backgroundSize: "18px 18px",
-};
 
 function friendlyError(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
@@ -81,28 +77,31 @@ function Avatar({
   size = 40,
   ring = false,
   src,
+  square = false,
 }: {
   name: string;
   size?: number;
   ring?: boolean;
   src?: string | null;
+  square?: boolean;
 }) {
   const ringClass = ring
     ? "ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-base)]"
     : "ring-1 ring-(--border)";
+  const shapeClass = square ? "rounded-[10px]" : "rounded-full";
   if (src?.trim()) {
     return (
       <img
         src={src}
         alt=""
-        className={`shrink-0 rounded-full object-cover ${ringClass}`}
+        className={`shrink-0 object-cover ${shapeClass} ${ringClass}`}
         style={{ width: size, height: size }}
       />
     );
   }
   return (
     <span
-      className={`flex shrink-0 items-center justify-center rounded-full bg-(--fill-2) font-semibold text-[var(--text-primary)] ${ringClass}`}
+      className={`flex shrink-0 items-center justify-center bg-(--fill-2) font-semibold text-[var(--text-primary)] ${shapeClass} ${ringClass}`}
       style={{ width: size, height: size, fontSize: Math.max(10, size * 0.36) }}
       aria-hidden
     >
@@ -124,8 +123,17 @@ function CollaborativeTab({
   const [userAvatarUrl, setUserAvatarUrl] = useState<string | null>(null);
   const [profileTarget, setProfileTarget] = useState<ProfileSheetTarget | null>(null);
   const [teamQuery, setTeamQuery] = useState("");
-  const [listFilter, setListFilter] = useState<"all" | "teams" | "friends">("all");
   const [teams, setTeams] = useState<Team[]>([]);
+  // Starred (favorite) teams float to the top of the card list.
+  const [favoriteTeamIds, setFavoriteTeamIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("struct.teams.favorites.v1");
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+    } catch {
+      return [];
+    }
+  });
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [threads, setThreads] = useState<ChatThreadT[]>([]);
@@ -141,9 +149,12 @@ function CollaborativeTab({
   const [peopleResults, setPeopleResults] = useState<TeamProfile[]>([]);
   const [peopleSearching, setPeopleSearching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [inviteEmail, setInviteEmail] = useState("");
   const [threadTitle, setThreadTitle] = useState("");
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showThreadForm, setShowThreadForm] = useState(false);
+  // Two-step destructive confirms ("Delete?" turns red for a few seconds).
+  const [confirmDeleteTeamId, setConfirmDeleteTeamId] = useState<string | null>(null);
+  const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState<string | null>(null);
   // Left pane starts open on desktop and as a closed drawer on small screens.
   const [leftOpen, setLeftOpen] = useState(
     () => typeof window === "undefined" || window.matchMedia("(min-width: 768px)").matches,
@@ -287,21 +298,30 @@ function CollaborativeTab({
     };
   }, [teamQuery]);
 
-  const handleInviteByEmail = () =>
-    void act(async () => {
+  // Members live in the chat topbar dropdown now — invite/remove are
+  // handed down to ChatThread instead of rendering in the side panel.
+  const handleInviteMember = (email: string) =>
+    act(async () => {
       if (!selectedTeam) throw new Error("Select a team first.");
-      const profile = await findProfileByEmail(inviteEmail);
+      const profile = await findProfileByEmail(email);
       if (!profile) throw new Error("No account found with that email.");
       await addTeamMember(selectedTeam.id, profile.id);
-      setInviteEmail("");
       await refreshTeamDetail(selectedTeam.id);
     }, "Member added.");
+
+  const handleRemoveMember = (member: TeamMember) =>
+    act(async () => {
+      if (!selectedTeam) throw new Error("Select a team first.");
+      await removeTeamMember(selectedTeam.id, member.id);
+      await refreshTeamDetail(selectedTeam.id);
+    }, "Member removed.");
 
   const handleCreateThread = () =>
     void act(async () => {
       if (!selectedTeam) throw new Error("Select a team first.");
       const thread = await createThread(selectedTeam.id, threadTitle);
       setThreadTitle("");
+      setShowThreadForm(false);
       await refreshTeamDetail(selectedTeam.id);
       setSelectedThread(thread);
     });
@@ -312,6 +332,43 @@ function CollaborativeTab({
       generalAttemptedRef.current.delete(selectedTeam.id);
       await refreshTeamDetail(selectedTeam.id);
     });
+
+  const armOrConfirm = (
+    current: string | null,
+    id: string,
+    setCurrent: Dispatch<SetStateAction<string | null>>,
+    run: () => void,
+  ) => {
+    if (current !== id) {
+      setCurrent(id);
+      window.setTimeout(() => setCurrent((prev) => (prev === id ? null : prev)), 3500);
+      return;
+    }
+    setCurrent(null);
+    run();
+  };
+
+  const handleDeleteTeam = (team: Team) =>
+    armOrConfirm(confirmDeleteTeamId, team.id, setConfirmDeleteTeamId, () =>
+      void act(async () => {
+        await deleteTeam(team.id);
+        const list = await listMyTeams();
+        setTeams(list);
+        setSelectedTeamId(list[0]?.id ?? null);
+        setSelectedThread(null);
+      }, `Deleted ${team.name}.`),
+    );
+
+  const handleDeleteThread = (thread: ChatThreadT) =>
+    armOrConfirm(confirmDeleteThreadId, thread.id, setConfirmDeleteThreadId, () =>
+      void act(async () => {
+        await deleteThread(thread.id);
+        if (threads.length <= 1) generalAttemptedRef.current.add(thread.teamId);
+        setThreads((prev) => prev.filter((t) => t.id !== thread.id));
+        setSelectedThread((prev) => (prev?.id === thread.id ? null : prev));
+        await refreshTeamDetail(thread.teamId);
+      }, "Chat deleted."),
+    );
 
   if (!isSupabaseConfigured) {
     return (
@@ -357,16 +414,31 @@ function CollaborativeTab({
       bio: selectedTeam.agentInstructions || undefined,
     });
   };
-  const filteredTeams = teamQuery.trim()
-    ? teams.filter((team) => team.name.toLowerCase().includes(teamQuery.trim().toLowerCase()))
-    : teams;
+  const filteredTeams = (
+    teamQuery.trim()
+      ? teams.filter((team) => team.name.toLowerCase().includes(teamQuery.trim().toLowerCase()))
+      : teams
+  ).slice().sort((a, b) => {
+    const aFav = favoriteTeamIds.includes(a.id) ? 0 : 1;
+    const bFav = favoriteTeamIds.includes(b.id) ? 0 : 1;
+    return aFav - bFav;
+  });
+
+  const toggleFavoriteTeam = (teamId: string) => {
+    setFavoriteTeamIds((prev) => {
+      const next = prev.includes(teamId) ? prev.filter((id) => id !== teamId) : [...prev, teamId];
+      try {
+        localStorage.setItem("struct.teams.favorites.v1", JSON.stringify(next));
+      } catch {
+        /* storage unavailable — favorites just won't persist */
+      }
+      return next;
+    });
+  };
 
   return (
-    <div
-      className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl"
-      style={dottedCanvasStyle}
-    >
-      <div className="flex items-center gap-3 rounded-t-2xl bg-(--fill-0)/75 px-3 py-2.5 backdrop-blur-md">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-(--border) bg-(--bg-panel) shadow-xl">
+      <div className="flex items-center gap-3 border-b border-(--border) px-3 py-2.5">
         {onOpenChat && (
           <button
             type="button"
@@ -408,7 +480,7 @@ function CollaborativeTab({
             type="button"
             aria-label="Close teams panel"
             onClick={() => setLeftOpen(false)}
-            className="absolute inset-0 z-30 bg-black/55 md:hidden"
+            className="absolute inset-0 z-30 bg-[var(--scrim)] md:hidden"
           />
         )}
         {/* ── Left: teams + friends (slides in/out; drawer on small screens) ── */}
@@ -416,29 +488,14 @@ function CollaborativeTab({
           id="teams-left-pane"
           aria-hidden={!leftOpen}
           inert={!leftOpen}
-          className={`absolute inset-y-0 left-0 z-40 w-[min(330px,85vw)] overflow-hidden bg-(--fill-0)/82 shadow-2xl backdrop-blur-md transition-all duration-300 ease-out md:static md:z-auto md:h-auto md:shrink-0 md:shadow-none ${
+          className={`absolute inset-y-0 left-0 z-40 w-[min(330px,85vw)] overflow-hidden border-r border-(--border) bg-[var(--bg-panel)] shadow-2xl transition-all duration-300 ease-out md:static md:z-auto md:h-auto md:shrink-0 md:shadow-none ${
             leftOpen
               ? "translate-x-0 opacity-100"
               : "-translate-x-full opacity-100 md:w-0 md:opacity-0"
           }`}
         >
           <div className="h-full w-[min(330px,85vw)] overflow-y-auto">
-          <div className="sticky top-0 z-20 rounded-tl-2xl bg-(--fill-0)/72 px-3 pb-3 pt-3 backdrop-blur-md">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">Teams</h2>
-              <p className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">Groups and people</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowCreateForm((v) => !v)}
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-(--fill-1) text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
-              title="Create team"
-              aria-label="Create team"
-            >
-              <IoAdd size={17} />
-            </button>
-          </div>
+          <div className="sticky top-0 z-20 bg-[var(--bg-panel)] px-4 pb-3 pt-4">
           <div
             className="relative"
             onBlur={(e) => {
@@ -537,264 +594,191 @@ function CollaborativeTab({
               </div>
             )}
           </div>
-          <div className="mt-3 grid grid-cols-3 rounded-lg bg-(--fill-1) p-0.5" role="tablist" aria-label="Filter chats">
-            {(
-              [
-                ["all", "All"],
-                ["teams", "Teams"],
-                ["friends", "Friends"],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                role="tab"
-                aria-selected={listFilter === value}
-                onClick={() => setListFilter(value)}
-                className={`rounded-md px-2 py-1.5 text-[10.5px] font-medium transition ${
-                  listFilter === value
-                    ? "bg-(--fill-3) text-[var(--text-primary)] shadow-sm"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="mt-3 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="ml-auto flex h-7 w-7 items-center justify-center rounded-full bg-(--fill-1) text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+              title="Create team"
+              aria-label="Create team"
+            >
+              <IoAdd size={16} />
+            </button>
           </div>
           </div>
-          <div className="px-3 pb-4">
-          {friends.length > 0 && (
-            <div className="flex gap-3 overflow-x-auto py-3">
-              {friends.map((friend) => (
-                <button
-                  key={friend.id}
-                  type="button"
-                  title={`View ${friend.displayName}'s profile`}
-                  onClick={() => setProfileTarget(friend)}
-                  className="flex shrink-0 flex-col items-center gap-1"
-                >
-                  <Avatar name={friend.displayName} size={52} ring src={friend.avatarUrl} />
-                  <span className="max-w-[56px] truncate text-[10px] text-[var(--text-secondary)]">{friend.displayName}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {/* <div className="flex items-center justify-around py-3 text-center">
-            <div>
-              <p className="text-[14px] font-bold text-[var(--text-primary)]">{teams.length}</p>
-              <p className="text-[10.5px] text-[var(--text-muted)]">teams</p>
-            </div>
-            <div>
-              <p className="text-[14px] font-bold text-[var(--text-primary)]">{friends.length}</p>
-              <p className="text-[10.5px] text-[var(--text-muted)]">friends</p>
-            </div>
-            <div>
-              <p className="text-[14px] font-bold text-[var(--text-primary)]">{incoming.length}</p>
-              <p className="text-[10.5px] text-[var(--text-muted)]">requests</p>
-            </div>
-          </div> */}
+          <div className="px-4 pb-8">
           {showCreateForm && (
-            <section className={panelClass}>
+            <section className={`${panelClass} mt-2`}>
               <h3 className={headingClass}>Create a team</h3>
               <div className="flex flex-col gap-1.5">
                 <input autoFocus value={teamForm.name} onChange={(e) => setTeamForm({ ...teamForm, name: e.target.value })} placeholder="Team name" className={inputClass} />
                 <input value={teamForm.description} onChange={(e) => setTeamForm({ ...teamForm, description: e.target.value })} placeholder="What is this team for?" className={inputClass} />
                 <input value={teamForm.agentName} onChange={(e) => setTeamForm({ ...teamForm, agentName: e.target.value })} placeholder="Agent name (default: Struct Agent)" className={inputClass} />
                 <textarea value={teamForm.agentInstructions} onChange={(e) => setTeamForm({ ...teamForm, agentInstructions: e.target.value })} placeholder="Agent instructions (optional)" rows={2} className={`${inputClass} resize-none`} />
-                <button type="button" onClick={handleCreateTeam} disabled={!teamForm.name.trim()} className=" rounded-lg bg-white px-3 py-1.5 text-[12px] font-semibold text-black transition hover:opacity-90 disabled:opacity-40">
+                <button type="button" onClick={handleCreateTeam} disabled={!teamForm.name.trim()} className=" rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--on-accent)] transition hover:opacity-90 disabled:opacity-40">
                   Create
                 </button>
               </div>
             </section>
           )}
 
-          {listFilter !== "friends" && (
-          <section id="teams-your-teams" className={`${panelClass} mt-3`}>
-            <h3 className={headingClass}>Groups</h3>
+          <section id="teams-your-teams" className="mt-7">
+            <h3 className={headingClass}>Your teams</h3>
             {loading && <p className="text-[11px] text-[var(--text-muted)]">Loading…</p>}
             {!loading && filteredTeams.length === 0 && (
               <p className="text-[12px] text-[var(--text-muted)]">
-                {teamQuery.trim() ? "No teams match your search." : "No teams yet — tap “New team” to make your first."}
+                {teamQuery.trim() ? "No teams match your search." : "No teams yet — tap + to make your first."}
               </p>
             )}
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-2">
               {filteredTeams.map((team) => (
-                <button
+                <div
                   key={team.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedTeamId(team.id);
-                    closeLeftOnSmallScreen();
-                  }}
-                  className={`flex items-center gap-2.5 rounded-lg px-2 py-2 text-left transition ${
-                    team.id === selectedTeamId
-                      ? "bg-(--fill-2)"
-                      : "hover:bg-(--fill-1)"
+                  className={`group flex items-center gap-1 rounded-lg px-2 py-2 transition ${
+                    team.id === selectedTeamId ? "bg-(--fill-2)" : "hover:bg-(--fill-1)"
                   }`}
                 >
-                  <Avatar name={team.name} size={34}  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] font-semibold text-[var(--text-primary)]">{team.name}</span>
-                    <span className="block truncate text-[11px] text-[var(--text-muted)]">Agent: {team.agentName}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          </section>
-          )}
-
-          {listFilter !== "teams" && (
-          <section id="teams-friends" className={`${panelClass} mt-3`}>
-            <h3 className={headingClass}>Friends</h3>
-            {incoming.length > 0 && (
-              <div className="mt-3">
-                <p className={headingClass}>Requests to you</p>
-                {incoming.map((request) => (
-                  <div key={request.id} className="mb-1 flex items-center gap-2 rounded-lg bg-(--fill-1) px-2 py-1.5">
-                    <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-primary)]">{request.requester.displayName}</span>
-                    <button type="button" className={smallBtnClass} onClick={() => void act(async () => { await respondFriendRequest(request.id, true); await refreshFriends(); }, "Friend added.")}>Accept</button>
-                    <button type="button" className={smallBtnClass} onClick={() => void act(async () => { await respondFriendRequest(request.id, false); await refreshFriends(); })}>Decline</button>
-                  </div>
-                ))}
-              </div>
-            )}
-            {/* {outgoing.length > 0 && (
-              <p className="mt-2 text-[11px] text-[var(--text-muted)]">
-                Waiting on: {outgoing.map((r) => r.addressee.displayName).join(", ")}
-              </p>
-            )} */}
-
-            <div className="mt-3 flex flex-col gap-1">
-              {friends.length === 0 && <p className="text-[11.5px] text-[var(--text-muted)]">N/A</p>}
-              {friends.map((friend) => (
-                <div key={friend.id} className="group flex items-center gap-2 rounded-lg px-1.5 py-1.5 transition hover:bg-(--fill-1)">
                   <button
                     type="button"
-                    onClick={() => setProfileTarget(friend)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    title={`${friend.displayName}'s profile`}
+                    onClick={() => {
+                      setSelectedTeamId(team.id);
+                      closeLeftOnSmallScreen();
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
                   >
-                    <Avatar name={friend.displayName} size={32} src={friend.avatarUrl} />
-                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-primary)]">
-                      {friend.displayName}
+                    <Avatar name={team.name} size={40} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14px] font-semibold text-[var(--text-primary)]">{team.name}</span>
+                      <span className="mt-0.5 line-clamp-2 text-[12.5px] leading-snug text-[var(--text-muted)]">
+                        {team.description || `Agent @${team.agentName.split(/\s+/)[0]}`}
+                      </span>
+                      <span className="mt-1 block text-right text-[10px] tabular-nums text-[var(--text-faint)]">
+                        {new Date(team.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" })}
+                      </span>
                     </span>
                   </button>
-                  {selectedTeam && (
+                  <div className="flex shrink-0 flex-col items-end justify-between gap-1 self-stretch py-0.5">
                     <button
                       type="button"
-                      className="shrink-0 rounded-md px-2 py-1 text-[10px] text-[var(--text-muted)] opacity-0 transition hover:bg-(--fill-2) hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100"
-                      onClick={() =>
-                        void act(async () => {
-                          await addTeamMember(selectedTeam.id, friend.id);
-                          await refreshTeamDetail(selectedTeam.id);
-                        }, `${friend.displayName} added to ${selectedTeam.name}.`)
+                      onClick={() => toggleFavoriteTeam(team.id)}
+                      aria-pressed={favoriteTeamIds.includes(team.id)}
+                      aria-label={
+                        favoriteTeamIds.includes(team.id) ? `Unstar ${team.name}` : `Star ${team.name}`
                       }
+                      title={favoriteTeamIds.includes(team.id) ? "Unstar team" : "Star team"}
+                      className={`transition hover:scale-110 ${
+                        favoriteTeamIds.includes(team.id)
+                          ? "text-[var(--warning)]"
+                          : "text-[var(--text-faint)] hover:text-[var(--warning)]"
+                      }`}
                     >
-                      Add to team
+                      {favoriteTeamIds.includes(team.id) ? <IoStar size={18} /> : <IoStarOutline size={18} />}
+                    </button>
+                  {team.ownerId === userId && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTeam(team)}
+                      aria-label={
+                        confirmDeleteTeamId === team.id
+                          ? `Confirm deleting ${team.name}`
+                          : `Delete ${team.name}`
+                      }
+                      title={confirmDeleteTeamId === team.id ? "Click again to delete" : "Delete team"}
+                      className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                        confirmDeleteTeamId === team.id
+                          ? "bg-[var(--danger)] text-white"
+                          : "text-[var(--text-muted)] opacity-0 hover:bg-(--fill-3) hover:text-[var(--danger)] focus:opacity-100 group-hover:opacity-100"
+                      }`}
+                    >
+                      <IoTrashOutline size={14} />
+                      {confirmDeleteTeamId === team.id ? "Delete?" : null}
                     </button>
                   )}
+                  </div>
                 </div>
               ))}
             </div>
           </section>
-          )}
 
           {selectedTeam && (
             <>
-              <section className="mt-4 pt-3">
-                {/* <h3 className={headingClass}>{selectedTeam.name}</h3> */}
-                <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                  {
-                    selectedTeam.agentInstructions}
-                </p>
-                <button
-                  type="button"
-                  onClick={openAgentProfile}
-                  className="mt-2 flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition hover:bg-(--fill-1)"
-                //   title={`${selectedTeam.agentName}'s profile`}
-                >
-                  <Avatar name={selectedTeam.agentName} size={32} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      {selectedTeam.agentName}
-                    </span>
-                    <span className="block truncate text-[10.5px] text-[var(--text-muted)]">
-                       @{selectedTeam.agentName.split(/\s+/)[0]}
-                    </span>
-                  </span>
-                </button>
-                <section className="mt-4 pt-3">
-                <h3 className={headingClass}>Chats</h3>
-                <div className="mb-2 flex gap-1.5">
-                  <input
-                    value={threadTitle}
-                    onChange={(e) => setThreadTitle(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleCreateThread()}
-                    placeholder="New chat title"
-                    className={inputClass}
-                  />
-                  <button type="button" onClick={handleCreateThread} className={smallBtnClass}>Start</button>
+              <section className="mt-8 border-t border-(--border) pt-5">
+                <section className="mt-6">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <h3 className="text-[11px] font-medium text-[var(--text-muted)]">Chats</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowThreadForm((v) => !v)}
+                    className="text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                  >
+                    + New chat
+                  </button>
                 </div>
-                <div className="flex flex-col gap-0.5">
+                {showThreadForm && (
+                  <div className="mb-2 flex gap-1.5">
+                    <input
+                      autoFocus
+                      value={threadTitle}
+                      onChange={(e) => setThreadTitle(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && handleCreateThread()}
+                      placeholder="New chat title"
+                      className={inputClass}
+                    />
+                    <button type="button" onClick={handleCreateThread} className={smallBtnClass}>Start</button>
+                  </div>
+                )}
+                <div className="flex flex-col gap-1">
                   {threads.length === 0 && <p className="px-2 text-[11.5px] text-[var(--text-muted)]">No chats yet — start the first conversation.</p>}
                   {threads.map((thread) => (
-                    <button
+                    <div
                       key={thread.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedThread(thread);
-                        closeLeftOnSmallScreen();
-                      }}
-                      className={`flex items-center gap-2.5 rounded-xl px-2 py-5 text-left transition ${
+                      className={`group flex items-center gap-1 rounded-lg px-2 py-2 transition ${
                         selectedThread?.id === thread.id ? "bg-(--fill-2)" : "hover:bg-(--fill-1)"
                       }`}
                     >
-                      <Avatar name={thread.title} size={32} />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                          {thread.title}
-                          {thread.forkedFrom ? <span className="ml-1.5 text-[9.5px] font-semibold uppercase text-[var(--text-muted)]">fork</span> : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedThread(thread);
+                          closeLeftOnSmallScreen();
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      >
+                        <Avatar name={thread.title} size={36} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {thread.title}
+                            {thread.forkedFrom ? <span className="ml-1.5 text-[9.5px] font-semibold uppercase text-[var(--text-muted)]">fork</span> : null}
+                          </span>
+                          <span className="block text-[10.5px] text-[var(--text-muted)]">
+                            {new Date(thread.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" })}
+                          </span>
                         </span>
-                        <span className="block text-[10.5px] text-[var(--text-muted)]">
-                          {new Date(thread.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" })}
-                        </span>
-                      </span>
-                    </button>
+                      </button>
+                      {(thread.createdBy === userId || selectedTeam.ownerId === userId) && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteThread(thread)}
+                          aria-label={
+                            confirmDeleteThreadId === thread.id
+                              ? `Confirm deleting ${thread.title}`
+                              : `Delete ${thread.title}`
+                          }
+                          title={confirmDeleteThreadId === thread.id ? "Click again to delete" : "Delete chat"}
+                          className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                            confirmDeleteThreadId === thread.id
+                              ? "bg-[var(--danger)] text-white"
+                              : "text-[var(--text-muted)] opacity-0 hover:bg-(--fill-3) hover:text-[var(--danger)] focus:opacity-100 group-hover:opacity-100"
+                          }`}
+                        >
+                          <IoTrashOutline size={14} />
+                          {confirmDeleteThreadId === thread.id ? "Delete?" : null}
+                        </button>
+                      )}
+                    </div>
                   ))}
                 </div>
               </section>
-                {members.map((member) => (
-                  <div key={member.id} className="flex items-center gap-2.5 rounded-xl px-2 py-1.5 transition hover:bg-(--fill-1)">
-                    <button
-                      type="button"
-                      onClick={() => setProfileTarget(member)}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                      title={`${member.displayName}'s profile`}
-                    >
-                      <Avatar name={member.displayName} size={32} src={member.avatarUrl} />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                          {member.displayName}
-                          {member.id === userId ? " (you)" : ""}
-                        </span>
-                        <span className="block truncate text-[10.5px] text-[var(--text-muted)]">{member.role}</span>
-                      </span>
-                    </button>
-                    {isOwner && member.id !== userId && (
-                      <button
-                        type="button"
-                        className={smallBtnClass}
-                        onClick={() => void act(async () => { await removeTeamMember(selectedTeam.id, member.id); await refreshTeamDetail(selectedTeam.id); }, "Member removed.")}
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                ))}
-                <div className="mt-2 flex gap-1.5">
-                  <input value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="Invite by email" className={inputClass} />
-                  <button type="button" onClick={handleInviteByEmail} className={smallBtnClass}>Add</button>
-                </div>
               </section>
 
             </>
@@ -820,6 +804,10 @@ function CollaborativeTab({
               onThreadUpdated={() => void refreshTeamDetail(selectedTeam.id)}
               onOpenProfile={(p) => setProfileTarget(p)}
               onOpenAgentProfile={openAgentProfile}
+              members={members}
+              canManageMembers={isOwner}
+              onInviteMember={handleInviteMember}
+              onRemoveMember={(member) => void handleRemoveMember(member)}
             />
           ) : selectedTeam ? (
             <div className="flex h-full flex-col items-center justify-center overflow-y-auto px-6">
@@ -832,7 +820,7 @@ function CollaborativeTab({
                 <button
                   type="button"
                   onClick={handleOpenGeneral}
-                  className="mt-4 rounded-xl bg-white px-4 py-2 text-[12.5px] font-semibold text-black transition hover:bg-white/85"
+                  className="mt-4 rounded-xl bg-[var(--accent)] px-4 py-2 text-[12.5px] font-semibold text-[var(--on-accent)] transition hover:opacity-85"
                 >
                   Open General chat
                 </button>
@@ -849,27 +837,11 @@ function CollaborativeTab({
                 <button
                   type="button"
                   onClick={() => setShowCreateForm(true)}
-                  className="rounded-xl bg-white px-5 py-2 text-[13px] font-semibold text-black transition hover:opacity-90"
+                  className="rounded-xl bg-[var(--accent)] px-5 py-2 text-[13px] font-semibold text-[var(--on-accent)] transition hover:opacity-90"
                 >
                   Create a team
                 </button>
               </div>
-              <div className="mt-8 grid w-full max-w-md grid-cols-3 gap-1.5">
-                {[0, 1, 2].map((tile) => (
-                  <button
-                    key={tile}
-                    type="button"
-                    onClick={() => setShowCreateForm(true)}
-                    aria-label="Create a team"
-                    className="flex aspect-square items-center justify-center rounded-xl border border-dashed border-(--border-strong) text-[22px] text-[var(--text-faint)] transition hover:bg-(--fill-1) hover:text-[var(--text-primary)]"
-                  >
-                    +
-                  </button>
-                ))}
-              </div>
-              <p className="mt-3 max-w-sm text-center text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                Your team threads will live here.
-              </p>
               </div>
             </div>
           )}
