@@ -112,6 +112,9 @@ export interface AIComposerProps {
   onStop?: () => void;
   /** `kind` is "files" or "folder". Return the chosen paths to attach them. */
   onAttach?: (kind?: "files" | "folder") => AttachResult;
+  /** Thinner rendering of the full composer (all controls kept, tighter
+   *  padding and 28px controls). For compact hosts (e.g. Teams threads). */
+  compact?: boolean;
   /** Optional host dictation. When omitted the composer records audio and
    *  hands it to `onTranscribe`, or falls back to the browser's SpeechRecognition. */
   onDictate?: () => string | void | Promise<string | void>;
@@ -349,6 +352,7 @@ export default function AIComposer({
   onAttach,
   onDictate,
   onTranscribe,
+  compact = false,
   className = "",
 }: AIComposerProps) {
   const reduce = !!useReducedMotion();
@@ -1143,7 +1147,7 @@ export default function AIComposer({
         </div>
       )}
 
-      <section className="aic-composer-card">
+      <section className={`aic-composer-card ${compact ? "aic-compact" : ""}`}>
         <canvas
           ref={sparkRef}
           className="pointer-events-none absolute inset-0 -z-10 h-full w-full rounded-[inherit]"
@@ -1201,9 +1205,9 @@ export default function AIComposer({
           onKeyDown={onKeyDown}
         />
 
-        <div className="relative flex flex-wrap items-center justify-between gap-2">
+        <div className="aic-bottom-row relative flex flex-wrap items-center justify-between gap-2">
           {/* Left controls */}
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="aic-left-controls flex min-w-0 items-center gap-2">
             {/* Add files */}
             <div className="relative">
               <button
@@ -1910,6 +1914,35 @@ const STYLE = `
 .aic-prompt-input::placeholder {
   color: var(--aic-placeholder);
   opacity: 1;
+}
+
+/* Compact: same full composer (attach/mode/model/voice/send), just thinner —
+   tighter padding and 28px controls instead of cropping features out. */
+.aic-composer-card.aic-compact {
+  padding: 8px 10px;
+  border-radius: 18px;
+}
+.aic-compact .aic-prompt-input {
+  margin-bottom: 4px;
+  font-size: 14px;
+  min-height: 20px;
+}
+.aic-compact .aic-pill-control,
+.aic-compact .aic-model-trigger-btn,
+.aic-compact .aic-submit-btn,
+.aic-compact .aic-queue-btn {
+  height: 28px;
+}
+.aic-compact .aic-submit-btn,
+.aic-compact .aic-queue-btn {
+  width: 28px;
+}
+.aic-compact .aic-bottom-row {
+  flex-wrap: wrap;
+}
+.aic-compact .aic-left-controls {
+  flex-wrap: wrap;
+  overflow: visible;
 }
 
 .aic-pill-control {

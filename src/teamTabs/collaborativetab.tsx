@@ -18,7 +18,7 @@
  */
 
 import { memo, useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { IoAdd, IoChatbubbleOutline, IoMenuOutline, IoSearchOutline, IoStar, IoStarOutline, IoTrashOutline } from "react-icons/io5";
+import { IoAdd, IoHome, IoMenuOutline, IoSearchOutline, IoStar, IoStarOutline, IoTrashOutline } from "react-icons/io5";
 import type { AISettings } from "../types";
 import { getCurrentUser } from "../lib/auth";
 import { isSupabaseConfigured } from "../lib/supabase";
@@ -44,6 +44,7 @@ import {
   type TeamProfile,
 } from "./assis";
 import ChatThread from "./chatthread";
+import type { ComposerModel } from "../components/ui/ai-prompt-composer";
 import { UserProfileSheet, type ProfileSheetTarget } from "./userprofile";
 
 const panelClass = "py-3";
@@ -113,9 +114,13 @@ function Avatar({
 function CollaborativeTab({
   settings,
   onOpenChat,
+  composerModels,
+  onModelChange,
 }: {
   settings: AISettings;
   onOpenChat?: () => void;
+  composerModels?: ComposerModel[];
+  onModelChange?: (key: string) => void;
 }) {
   const [userId, setUserId] = useState<string | null>(null);
   const [userName, setUserName] = useState("You");
@@ -438,16 +443,16 @@ function CollaborativeTab({
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-(--border) bg-(--bg-panel) shadow-xl">
-      <div className="flex items-center gap-3 border-b border-(--border) px-3 py-2.5">
+      <div className="flex items-center gap-3  px-3 py-2.5">
         {onOpenChat && (
           <button
             type="button"
             onClick={onOpenChat}
-            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+            className="flex h-8 shrink-0 items-center rounded-lg px-2 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
             title="Return to chat"
           >
-            <IoChatbubbleOutline size={16} />
-            <span>Chat</span>
+            <IoHome size={16} />
+            <span></span>
           </button>
         )}
         <button
@@ -469,7 +474,7 @@ function CollaborativeTab({
         >
           <Avatar name={userName} size={32} src={userAvatarUrl} />
         </button>
-        <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-[var(--text-primary)]">Collaborate</span>
+        <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-[var(--text-primary)]">Teams</span>
         {notice && !error && <p className="max-w-[240px] truncate text-[11.5px] text-[var(--text-muted)]">{notice}</p>}
         {error && <p className="max-w-md text-right text-[11.5px] leading-snug text-[var(--danger)]">{error}</p>}
       </div>
@@ -488,7 +493,7 @@ function CollaborativeTab({
           id="teams-left-pane"
           aria-hidden={!leftOpen}
           inert={!leftOpen}
-          className={`absolute inset-y-0 left-0 z-40 w-[min(330px,85vw)] overflow-hidden border-r border-(--border) bg-[var(--bg-panel)] shadow-2xl transition-all duration-300 ease-out md:static md:z-auto md:h-auto md:shrink-0 md:shadow-none ${
+          className={`absolute inset-y-0 left-0 z-40 w-[min(330px,85vw)] overflow-hidden bg-[var(--bg-panel)] shadow-2xl transition-all duration-300 ease-out md:static md:z-auto md:h-auto md:shrink-0 md:shadow-none ${
             leftOpen
               ? "translate-x-0 opacity-100"
               : "-translate-x-full opacity-100 md:w-0 md:opacity-0"
@@ -595,36 +600,16 @@ function CollaborativeTab({
             )}
           </div>
           <div className="mt-3 flex items-center justify-end">
-            <button
-              type="button"
-              onClick={() => setShowCreateForm((v) => !v)}
-              className="ml-auto flex h-7 w-7 items-center justify-center rounded-full bg-(--fill-1) text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
-              title="Create team"
-              aria-label="Create team"
-            >
-              <IoAdd size={16} />
-            </button>
+           
           </div>
           </div>
           <div className="px-4 pb-8">
-          {showCreateForm && (
-            <section className={`${panelClass} mt-2`}>
-              <h3 className={headingClass}>Create a team</h3>
-              <div className="flex flex-col gap-1.5">
-                <input autoFocus value={teamForm.name} onChange={(e) => setTeamForm({ ...teamForm, name: e.target.value })} placeholder="Team name" className={inputClass} />
-                <input value={teamForm.description} onChange={(e) => setTeamForm({ ...teamForm, description: e.target.value })} placeholder="What is this team for?" className={inputClass} />
-                <input value={teamForm.agentName} onChange={(e) => setTeamForm({ ...teamForm, agentName: e.target.value })} placeholder="Agent name (default: Struct Agent)" className={inputClass} />
-                <textarea value={teamForm.agentInstructions} onChange={(e) => setTeamForm({ ...teamForm, agentInstructions: e.target.value })} placeholder="Agent instructions (optional)" rows={2} className={`${inputClass} resize-none`} />
-                <button type="button" onClick={handleCreateTeam} disabled={!teamForm.name.trim()} className=" rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--on-accent)] transition hover:opacity-90 disabled:opacity-40">
-                  Create
-                </button>
-              </div>
-            </section>
-          )}
+          
 
-          <section id="teams-your-teams" className="mt-7">
+          <section id="teams-your-teams" className="mt-1">
             <h3 className={headingClass}>Your teams</h3>
             {loading && <p className="text-[11px] text-[var(--text-muted)]">Loading…</p>}
+            
             {!loading && filteredTeams.length === 0 && (
               <p className="text-[12px] text-[var(--text-muted)]">
                 {teamQuery.trim() ? "No teams match your search." : "No teams yet — tap + to make your first."}
@@ -635,28 +620,35 @@ function CollaborativeTab({
                 <div
                   key={team.id}
                   className={`group flex items-center gap-1 rounded-lg px-2 py-2 transition ${
-                    team.id === selectedTeamId ? "bg-(--fill-2)" : "hover:bg-(--fill-1)"
+                    team.id === selectedTeamId ? "bg-(--fill-1)" : "hover:bg-(--fill-2)"
                   }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedTeamId(team.id);
-                      closeLeftOnSmallScreen();
-                    }}
-                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                  >
-                    <Avatar name={team.name} size={40} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[14px] font-semibold text-[var(--text-primary)]">{team.name}</span>
-                      <span className="mt-0.5 line-clamp-2 text-[12.5px] leading-snug text-[var(--text-muted)]">
-                        {team.description || `Agent @${team.agentName.split(/\s+/)[0]}`}
-                      </span>
-                      <span className="mt-1 block text-right text-[10px] tabular-nums text-[var(--text-faint)]">
-                        {new Date(team.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" })}
-                      </span>
-                    </span>
-                  </button>
+                <button
+                type="button"
+                onClick={() => {
+                  setSelectedTeamId(team.id);
+                  closeLeftOnSmallScreen();
+                }}
+                className="relative flex min-w-0 flex-1 items-center gap-3 text-left py-2"
+              >
+                <Avatar name={team.name} size={45} />
+
+                {/* Centered vertically against the Avatar */}
+                <span className="flex min-w-0 flex-1 flex-col justify-center pr-10">
+                  <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+                    {team.name}
+                  </span>
+                  <span className="mt-0.5 line-clamp-2 text-[12.5px] text-[var(--text-muted)]">
+                    {team.description || `Agent @${team.agentName.split(/\s+/)[0]}`}
+                  </span>
+                </span>
+
+                {/* Pi*/}
+                <span className="absolute bottom-1 right-0 text-[10px] tabular-nums text-[var(--text-faint)] mx-3">
+                  {new Date(team.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" })}
+                </span>
+              </button>
+
                   <div className="flex shrink-0 flex-col items-end justify-between gap-1 self-stretch py-0.5">
                     <button
                       type="button"
@@ -690,15 +682,40 @@ function CollaborativeTab({
                           : "text-[var(--text-muted)] opacity-0 hover:bg-(--fill-3) hover:text-[var(--danger)] focus:opacity-100 group-hover:opacity-100"
                       }`}
                     >
-                      <IoTrashOutline size={14} />
+                      <IoTrashOutline size={14} className = "" />
                       {confirmDeleteTeamId === team.id ? "Delete?" : null}
                     </button>
                   )}
                   </div>
+                  
                 </div>
               ))}
             </div>
+             <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="ml-auto my-3 mx-70 flex items-center justify-center rounded-lg bg-(--fill-2) text-[var(--text-secondary)] transition hover:bg-(--fill-3) hover:text-[var(--text-primary)] h-7 w-7"
+              title="Create team"
+              aria-label="Create team"
+            >
+              <IoAdd size={16} />
+            </button>
+            {showCreateForm && (
+            <section className={`${panelClass} mt-2`}>
+              <h3 className={headingClass}>Create a team</h3>
+              <div className="flex flex-col gap-1.5">
+                <input autoFocus value={teamForm.name} onChange={(e) => setTeamForm({ ...teamForm, name: e.target.value })} placeholder="Team name" className={inputClass} />
+                <input value={teamForm.description} onChange={(e) => setTeamForm({ ...teamForm, description: e.target.value })} placeholder="What is this team for?" className={inputClass} />
+                <input value={teamForm.agentName} onChange={(e) => setTeamForm({ ...teamForm, agentName: e.target.value })} placeholder="Agent name (default: Struct Agent)" className={inputClass} />
+                <textarea value={teamForm.agentInstructions} onChange={(e) => setTeamForm({ ...teamForm, agentInstructions: e.target.value })} placeholder="Agent instructions (optional)" rows={2} className={`${inputClass} resize-none`} />
+                <button type="button" onClick={handleCreateTeam} disabled={!teamForm.name.trim()} className=" rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--on-accent)] transition hover:opacity-90 disabled:opacity-40">
+                  Create
+                </button>
+              </div>
+            </section>
+          )}
           </section>
+
 
           {selectedTeam && (
             <>
@@ -805,6 +822,8 @@ function CollaborativeTab({
               onOpenProfile={(p) => setProfileTarget(p)}
               onOpenAgentProfile={openAgentProfile}
               members={members}
+              composerModels={composerModels}
+              onModelChange={onModelChange}
               canManageMembers={isOwner}
               onInviteMember={handleInviteMember}
               onRemoveMember={(member) => void handleRemoveMember(member)}

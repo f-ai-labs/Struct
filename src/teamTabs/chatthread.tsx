@@ -12,7 +12,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  IoArrowBack,
   IoChatbubbleOutline,
   IoChevronDownOutline,
   IoGitBranchOutline,
@@ -37,6 +36,8 @@ import { runTeamAgentReply, targetsAgent } from "./agentinteg";
 import AgenticActivity from "../components/AgenticActivity";
 import type { AgenticActivity as AgenticActivityType } from "../agentic";
 import ThinkingIndicator from "../../components/ThinkingIndicator";
+import AIComposer, { type ComposerModel } from "../components/ui/ai-prompt-composer";
+import { buildAttachmentContext, pickFiles, pickFolder } from "../lib/attachments";
 import { Bubble, BubbleContent } from "../components/ui/c-message-3-utils/bubble";
 import {
   Message,
@@ -61,6 +62,8 @@ interface Props {
   onApproval?: (activity: import("../agentic").AgenticActivity) => Promise<boolean>;
   /** Team roster for the topbar members dropdown (includes agent separately). */
   members?: TeamMember[];
+  composerModels?: ComposerModel[];
+  onModelChange?: (key: string) => void;
   canManageMembers?: boolean;
   onInviteMember?: (email: string) => Promise<void>;
   onRemoveMember?: (member: TeamMember) => void;
@@ -98,12 +101,13 @@ export default function ChatThread({
   currentUserId,
   currentUserName,
   settings,
-  onBack,
   onForkCreated,
   onThreadUpdated,
   onOpenProfile,
   onOpenAgentProfile,
   members = [],
+  composerModels,
+  onModelChange,
   canManageMembers = false,
   onInviteMember,
   onRemoveMember,
@@ -292,20 +296,20 @@ export default function ChatThread({
     }
   };
 
-  const handleSend = async () => {
-    const content = draft.trim();
-    if (!content || agentBusy) return;
+  type QueuedMessage = { content: string; targeted: boolean; replyTo: ThreadMessage | null; replyChatRoot: ThreadMessage | null };
+  const queuedMessageRef = useRef<QueuedMessage | null>(null);
+
+  const postUserMessage = async ({ content, targeted, replyTo: replyTarget, replyChatRoot: chatRoot }: QueuedMessage) => {
     setError(null);
-    const targeted = askAgent || targetsAgent(content, team.agentName);
-    const relativeTo = replyChatRoot ?? replyTo;
+    const relativeTo = chatRoot ?? replyTarget;
     try {
       const posted = await postThreadMessage({
         threadId: thread.id,
         teamId: team.id,
         content,
-        parentId: replyChatRoot ? rootForReply(relativeTo!).id : null,
-        replyToId: !replyChatRoot && replyTo ? replyTo.id : null,
-        replyKind: replyChatRoot ? "thread" : replyTo ? "normal" : undefined,
+        parentId: chatRoot ? rootForReply(relativeTo!).id : null,
+        replyToId: !chatRoot && replyTarget ? replyTarget.id : null,
+        replyKind: chatRoot ? "thread" : replyTarget ? "normal" : undefined,
         targetAgent: targeted,
         authorName: currentUserName,
       });
@@ -320,6 +324,40 @@ export default function ChatThread({
       setError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const handleSend = (raw?: string, attachments?: string[]) => {
+    void (async () => {
+    let content = (raw ?? draft).trim();
+    if (!content) return;
+    if (attachments?.length) {
+      const ctx = await buildAttachmentContext(attachments).catch(() => "");
+      if (ctx) content = `${content}\n\n${ctx}`;
+    }
+    const queued: QueuedMessage = {
+      content,
+      targeted: askAgent || targetsAgent(content, team.agentName),
+      replyTo,
+      replyChatRoot,
+    };
+    // Same queueing as the main composer: hold the message while the agent
+    // is mid-turn instead of dropping it on the floor.
+    if (agentBusy) {
+      queuedMessageRef.current = queued;
+      return;
+    }
+    void postUserMessage(queued);
+    })();
+  };
+
+  useEffect(() => {
+    if (agentBusy || !queuedMessageRef.current) return;
+    const queued = queuedMessageRef.current;
+    queuedMessageRef.current = null;
+    void postUserMessage(queued);
+    // postUserMessage reads current render state (messages/reply targets)
+    // captured in the queued snapshot for targeting; re-run when busy flips.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentBusy]);
 
   const handleDoubleTapLike = (message: ThreadMessage) => {
     setBurstId(message.id);
@@ -358,7 +396,7 @@ export default function ChatThread({
           ? onOpenProfile?.({ id: message.authorId, displayName: authorName, email: null, avatarUrl: null })
           : undefined;
     return (
-      <div key={message.id} className={`group ${isReply ? "ml-3 border-l border-(--border) pl-4" : ""}`}>
+      <div key={message.id} className={`group ${isReply ? "ml-3 pl-4" : ""}`}>
         <div className="py-1">
           <Message align={own ? "end" : "start"} className="min-w-0 flex-1">
             <MessageContent>
@@ -382,7 +420,7 @@ export default function ChatThread({
             )}
             <div className="relative inline-block max-w-full" onDoubleClick={() => handleDoubleTapLike(message)} title="">
               {message.replyKind === "normal" && message.replyToId && (
-                <div className="mb-1 max-w-full rounded-xl border-l-2 border-(--border-strong) bg-(--fill-1)/80 px-2.5 py-1.5 text-left">
+                <div className="mb-1 max-w-full rounded-xl bg-(--fill-3)/80 px-2.5 py-1.5 text-left">
                   {(() => {
                     const referenced = messages.find((item) => item.id === message.replyToId);
                     return (
@@ -465,6 +503,7 @@ export default function ChatThread({
                   aria-label={`Open thread (${children.length})`}
                   className="flex h-7 w-7 items-center justify-center transition hover:text-[var(--text-primary)]"
                 >
+                  {/*i lowk couldnt find a better icon to use lol */}
                   <IoGitBranchOutline size={15} />
                 </button>
               )}
@@ -501,9 +540,9 @@ export default function ChatThread({
   const activeReplyChildren = activeReplyRoot ? (childrenByParent.get(activeReplyRoot.id) ?? []) : [];
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2 border-b border-(--border) px-5 py-3">
-        <button
+    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center gap-2 px-5 py-3">
+        {/* <button
           type="button"
           onClick={() => {
             if (activeReplyRoot) {
@@ -517,8 +556,8 @@ export default function ChatThread({
           title={activeReplyRoot ? "Back to thread" : "Open teams panel"}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-(--fill-1) hover:text-[var(--text-primary)]"
         >
-          <IoArrowBack size={15} />
-        </button>
+          {/* <IoArrowForward size={15} />
+        </button> */}
         <div className="min-w-0 flex-1">
           <h3 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
             {activeReplyRoot ? "Replies" : thread.title}
@@ -733,7 +772,7 @@ export default function ChatThread({
         </div>
       </div>
 
-      <div className="border-t border-(--border) px-5 py-3.5 sm:px-6">
+      <div className="shrink-0 border-t border-(--border) px-5 py-3.5 sm:px-6">
         <div className="w-full">
           {error && (
             <p className="mb-2 rounded-lg bg-(--fill-1) px-3 py-2 text-[11.5px] text-[var(--danger)]">{error}</p>
@@ -755,44 +794,40 @@ export default function ChatThread({
           {!currentUserId && (
             <p className="mb-2 text-[11.5px] text-[var(--text-muted)]">Sign in to post in this thread.</p>
           )}
-          <div className="flex items-center gap-1.5 rounded-2xl border border-(--border) bg-(--fill-1) px-2 py-1.5 pl-4 transition focus-within:border-(--border-strong)">
-            <textarea
+          <div className="flex flex-wrap items-end gap-2">
+            
+            <AIComposer
+              compact
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  void handleSend();
-                }
-              }}
-              rows={1}
+              onValueChange={setDraft}
+              disabled={!currentUserId}
+              maxInputHeight={120}
+              models={composerModels}
+              defaultModel={composerModels?.length ? `${settings.provider}:${settings.model}` : undefined}
+              onModelChange={onModelChange}
+              defaultEffort="Medium"
+              onAttach={(kind) => (kind === "folder" ? pickFolder() : pickFiles())}
               placeholder={
                 activeReplyRoot
                   ? `Reply to ${activeReplyRoot.authorName}…`
                   : `Message ${team.name}… tag @${team.agentName.split(/\s+/)[0]} to ask them`
               }
-              className="max-h-36 min-h-0 flex-1 resize-none bg-transparent py-1.5 text-[14.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]"
+              onSend={(text, detail) => handleSend(text, detail.attachments)}
+              className="min-w-0 flex-[1_1_240px]"
+              
             />
             <button
               type="button"
               onClick={() => setAskAgent((v) => !v)}
               aria-pressed={askAgent}
               title={`Send this message to ${team.agentName}`}
-              className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`mb-1 shrink-0 rounded-full px-2.5 py-1.5 text-[11px] font-medium transition ${
                 askAgent
                   ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                  : "text-[var(--text-secondary)] hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-(--fill-1) hover:text-[var(--text-primary)]"
               }`}
             >
               @{team.agentName.split(/\s+/)[0]}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSend()}
-              disabled={!draft.trim() || agentBusy || !currentUserId}
-              className="shrink-0 px-3 py-1 text-[13px] font-semibold text-[var(--accent)] transition hover:opacity-80 disabled:opacity-40"
-            >
-              Send
             </button>
           </div>
         </div>

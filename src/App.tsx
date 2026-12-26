@@ -4301,7 +4301,12 @@ const handleAnimationComplete = () => {
             )}
             {mainView === "teams" && (
               <div className="flex min-h-0 flex-1 flex-col p-2">
-                <CollaborativeTab settings={settings} onOpenChat={() => setMainView("chat")} />
+                <CollaborativeTab
+                  settings={settings}
+                  onOpenChat={() => setMainView("chat")}
+                  composerModels={promptModels}
+                  onModelChange={handlePromptModelChange}
+                />
               </div>
             )}
             {mainView === "chat" && (
