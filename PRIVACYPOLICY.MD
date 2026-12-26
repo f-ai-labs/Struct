@@ -1,117 +1,86 @@
 # Privacy Policy
 
-**Last Updated:** September 28, 2026
+**Effective date:** December 26, 2026
 
-## Struct Privacy Policy
+**Repository copy; canonical hosted policy:** https://f-ai-labs.github.io/F-AI_HQ/privacypolicyandterms/
 
-Thank you for using Struct.
+## Scope
 
-Struct is an **early-stage development project**. Features, functionality, and behavior may change without notice as the software continues to evolve. By using this application, you acknowledge that it is provided in its current state and may contain bugs, errors, or incomplete functionality.
+This policy describes information handled by the Struct desktop application and, when you choose to use them, Struct's optional account and hosted backend features. "Struct," "we," "us," and "our" refer to the project and the people or organization operating it. Struct is not an enterprise or regulated-data service.
 
-## No Payment Information
+## Local-first use
 
-Struct is **free**. There is no subscription, no paid plan, and no
-checkout. F-AI does not process, collect, or store any payment or
-card information. No feature of the application is gated behind a paid tier.
+Without an account or optional connected feature, Struct is designed to keep application preferences and workspace data on your device. Struct's editor, terminal, local MCP tools, and local-model integrations can operate locally.
 
-## Data Collection
+Opening or editing a workspace does not itself upload workspace contents to F-AI-operated servers. Workspace access is limited to the folder or files you open or select.
 
-Struct is **local-first**. Application data stays on your device by default. Some data is collected server-side only when you choose to create an account, and third-party services are contacted only when you configure them.
+## Optional account and cloud features
 
-### Without an account
+If you choose to create or sign in to an account, account and synchronization features may process:
 
-Application data, including settings and configuration, is saved **only on your device**. The editor, filesystem tools, terminal, and local models (Ollama) work fully offline.
+- email address, display name, avatar URL, account identifier, sign-in and session information;
+- chats or settings you explicitly choose to synchronize;
+- provider API keys you explicitly store for BYOK features, when account key storage is enabled;
+- operational, security, and abuse-prevention information needed to operate the service.
 
-### With an account (opt-in)
+Cloud sync and account features are optional. Delete or export controls may be provided where supported. Deletion of local or remote data may be limited by backups, logs, provider processing, legal retention, or security requirements.
 
-If you choose to sign in, we use **Supabase** to provide the backend for that
-account. Signing in means the following is stored on our servers so the feature
-can work:
+## AI providers and connected services
 
-* **Account information** — email address, display name, avatar URL, account
-  identifier, and the date you joined
-* **Authentication data** — login events, session information, and security
-  signals, used to protect your account
-* **Application data you sync** — chat history and application settings you
-  choose to synchronize
-* **Provider API keys (BYOK)** — if you store a key, it is encrypted
-  server-side (AES-256-GCM) before storage. The decrypted key exists only in
-  memory on your device while the application is running and is never written to
-  disk. Keys are scoped to your account and are not readable by other users.
+Struct can send prompts and relevant context to an AI provider you configure. This can include local files, pasted content, tool output, web content, email, calendar data, or other connected-service data. Using a provider may send data outside your device. Your selected provider's terms and privacy policy apply in addition to this policy.
 
-An account is **optional**. You can use Struct without signing in, and you
-can delete your synced data at any time from Settings → Privacy & Data.
+Hosted/backend-routed requests may be received or retained temporarily by the F-AI backend for authentication, routing, billing if introduced in the future, abuse prevention, debugging, security, or service operation. Do not send passwords, payment-card data, government identifiers, confidential client data, protected health information, or export-controlled information unless you have a lawful right and the applicable safeguards.
 
-## Local Storage
+MCP servers, OAuth integrations, extensions, and third-party tools are independently operated. Struct cannot control or assume responsibility for their privacy practices. Review each service before connecting it and grant only the permissions needed.
 
-Application preferences, configuration, and other locally stored data remain on your device.
+## Files and permissions
 
-Struct does not automatically upload or synchronize this information to any servers operated by us, except for data you explicitly choose to sync while signed in.
+Struct can read and write files in an explicitly opened workspace or selected file. Destructive or write operations should be shown for approval unless you deliberately enable an auto-approve setting. Agent, terminal, MCP, and plugin actions can change local or remote resources. You remain responsible for review and appropriate backups.
 
-## Filesystem Access (Code Editor & Agentic File Tools)
+Certain MCP import features may inspect known configuration locations only when you explicitly choose to scan them. Imported configurations are stored locally and should be reviewed before use.
 
-Struct includes an integrated code editor and agentic file tools that can read and write files on your device. This access is strictly scoped:
+## Local and optional remote data
 
-* **You choose the scope.** For the editor and agentic file tools, the application only accesses the workspace folder you explicitly open, or the individual files you select through the file picker. It does not scan or index arbitrary locations on your device.
-* **MCP config discovery is an explicit, separate action.** The "Import from other apps" feature in Settings looks for MCP server configuration files written by other applications (Claude Desktop, Cursor, VS Code, Windsurf, and project-level `.mcp.json`). This is the one feature that reads known configuration paths outside your workspace folder. It runs only when you click **Scan**, it reads only those specific well-known config files, it never writes to them, and it does not run automatically at startup. The server definitions you import are then stored locally and shown to you for review before use.
-* **All file operations are local.** Reading, writing, editing, renaming, searching, and deleting files is performed entirely on your device through the local native (Tauri/Rust) layer. No file contents are uploaded to any servers operated by us.
-* **AI modifications require approval.** When the AI requests a destructive operation (writing, editing, deleting, creating, or renaming files), Struct asks for your explicit approval before executing it. Every tool call is displayed in an activity feed with its status and result.
-* **Live editor sync.** Open editor tabs re-read their files from disk so changes made by the AI — or by any other process on your device — appear in real time. This polling reads only files you have opened in the editor.
+Depending on features used, Struct may store on-device:
 
-## Third-Party Services You Connect (MCP Servers, OAuth Integrations)
+- settings and provider configuration;
+- chat history;
+- OAuth or provider configuration;
+- local logs and crash or diagnostic information;
+- application state and cached integration data.
 
-Struct can connect to external services on your behalf. These connections are **opt-in, individually configured, and disabled by default**. Nothing below happens unless you set it up yourself.
+Do not assume on-device storage is encrypted unless a particular feature says it is. Use device security and backups appropriate to the sensitivity of your workspace.
 
-* **Model Context Protocol (MCP) servers.** MCP servers are third-party programs you configure. Depending on the server you add, running one may allow it to read files, execute commands, or access network services within the permissions you granted it. Struct displays every tool call in its activity feed and asks for your approval before running tools a server has not marked read-only. **We do not host, operate, or review third-party MCP servers**, and their handling of your data is governed by their own authors' terms.
-* **Google Workspace (Gmail and Calendar).** If you connect a Google account, Struct uses Google's OAuth flow to obtain access tokens limited to the scopes you approve. Email and calendar data is then read directly from Google and sent to the AI provider you configured, so the model can answer questions about it. Revoking access from your Google account settings immediately disables the connection. Google access tokens are stored locally on your device and are never sent to servers operated by us.
+## Website and network data
 
-### AI provider visibility
+The repository, website, update service, account backend, and provider integrations may process standard request information such as IP address, user-agent, timestamps, diagnostic events, and requested resources. The live hosted policy is controlling for hosted F-AI services.
 
-If you ask the AI to read, modify, or look up information — a file, a web page, an email, or a calendar event — the relevant contents are sent directly to the AI provider endpoint you configured so the model can work with them. This can happen with or without a F-AI account, depending on which provider you have set up. How those providers handle that data is governed by their own privacy policies and terms.
+## Cookies and analytics
 
-## No Warranty
+Struct's desktop application may not use browser cookies. Any website or hosted backend may use essential cookies, local storage, security, or analytics technologies described in the canonical hosted policy. Disable or block technologies only if you understand the impact on sign-in and service operation.
 
-Struct is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to warranties of:
+## Security
 
-* Merchantability
-* Fitness for a particular purpose
-* Reliability
-* Availability
-* Accuracy
-* Non-infringement
+Reasonable technical and organizational safeguards may be used, but no system is guaranteed secure. Keep credentials private, revoke integrations you do not use, and do not treat an approval prompt or sandbox as a guarantee against bugs or malicious third-party content.
 
-There is no guarantee that the software will be error-free, secure, or uninterrupted.
+## Children
 
-## Limitation of Liability
+Struct is a developer tool and is not directed to children under 13, or to a higher minimum age required by applicable law. Users under 18 should only use the software or hosted account features with permission and, where required, supervision or consent from a parent or legal guardian.
 
-By using Struct, you acknowledge and agree that you use the software **entirely at your own risk**.
+## Your choices
 
-To the maximum extent permitted by applicable law, the developers and contributors of Struct shall **not be liable** for any direct, indirect, incidental, consequential, special, exemplary, or punitive damages, including but not limited to:
+You can avoid account and cloud features, use local providers, disconnect integrations, revoke OAuth access, remove local account information, and delete synchronized data through supported controls. Provider and account deletion controls may be separate.
 
-* Data loss
-* Loss of profits
-* Corrupted files
-* Hardware or software damage
-* Security incidents
-* Service interruptions
-* Any other damages arising from the use or inability to use the application
+## Changes
 
-You assume full responsibility for any actions taken using the software and any consequences resulting from those actions.
-
-## Open Source License
-
-Struct is distributed under the **Struct Source-Available License 1.0**.
-
-The license grants permission to use, modify, and share the software for
-personal and other non-commercial purposes. Commercial redistribution requires
-prior written permission from F-AI.
-
-The software is provided **without warranty** as described in the license.
-
-## Changes to This Policy
-
-This Privacy Policy may be updated as the project evolves. Continued use of Struct after changes are made constitutes acceptance of the updated policy.
+The effective date and latest canonical copy govern. Material changes will be reflected in the canonical hosted policy and, where practical, repository copies.
 
 ## Contact
 
-If you have questions regarding this Privacy Policy or the project, please contact the project maintainer through the official GitHub repository or other official project channels.
+Privacy questions or requests should use the official Struct repository: https://github.com/f-ai-labs/Struct
+
+Do not send passwords, API keys, private keys, or complete private repositories in a privacy request.
+
+## License
+
+The Struct client source and application are licensed under the MIT License in `LICENSE`, unless a separate notice for a bundled or third-party component says otherwise.

@@ -9,6 +9,7 @@ import { openExternalUrl as openUrl } from "../src/lib/external";
 import { useErrorHandler } from "../src/errorContext";
 import { useTranslation } from "../src/i18n";
 import appIcon from "../src/assets/images/icon.png";
+import type { NeoUser, Profile } from "../src/lib/auth";
 import { LuLibraryBig } from "react-icons/lu";
 import PROM from "../src/components/promot";
 interface Props {
@@ -22,6 +23,8 @@ interface Props {
   onDeleteSession: (id: string) => void;
   /** True when the user is signed in — chats then sync to their account. */
   signedIn?: boolean;
+  account?: NeoUser | null;
+  accountProfile?: Profile | null;
 
   /* App-level controls relocated from the removed top menu. */
   onOpenInfoPanel?: () => void;
@@ -59,6 +62,44 @@ interface MenuDef {
   items: { label: string; action: () => void; shortcut?: string; disabled?: boolean }[];
 }
 
+function AccountAvatar({ account, profile, size = 25 }: { account?: NeoUser | null; profile?: Profile | null; size?: number }) {
+  const [failed, setFailed] = useState(false);
+  const src = profile?.avatarUrl ?? account?.avatarUrl ?? "";
+  const name = profile?.name ?? account?.name ?? "";
+  const initials = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase())
+    .join("");
+
+  if (src && !failed) {
+    return (
+      <img
+        src={src}
+        alt=""
+        onError={() => setFailed(true)}
+        style={{ width: size, height: size }}
+        className="shrink-0 rounded-full border border-(--border) object-cover"
+      />
+    );
+  }
+
+  if (initials) {
+    return (
+      <span
+        aria-hidden
+        style={{ width: size, height: size, fontSize: Math.max(8, size * 0.38) }}
+        className="flex shrink-0 items-center justify-center rounded-full border border-(--border) bg-(--fill-2) font-medium text-[var(--text-primary)]"
+      >
+        {initials}
+      </span>
+    );
+  }
+
+  return <IoPersonCircleOutline size={size} />;
+}
+
 // type TranslateFn = (key: string, vars?: Record<string, string | number>) => string;
 
 // function formatRelative(ts: number, t: TranslateFn): string {
@@ -83,6 +124,8 @@ export default function ChatHistorySidebar({
   onNewChat,
   onDeleteSession,
   // signedIn = false,
+  account,
+  accountProfile,
   onOpenInfoPanel,
   onOpenTab2,
   onPROMOpen,
@@ -240,8 +283,10 @@ export default function ChatHistorySidebar({
       <button type="button" onClick={onOpenPlugins} className={railButton} title="Plugins" aria-label="Plugins"><LuLibraryBig size={22}/></button>
       <button type="button" onClick={onOpenTeams} className={`${railButton} ${teamsActive ? "bg-(--fill-2) text-[var(--text-primary)]" : ""}`} title="Teams" aria-label="Teams" aria-current={teamsActive ? "page" : undefined}><IoPeopleOutline size={22}/></button>
       <div className="mt-auto flex flex-col gap-2">
-        <button type="button" onClick={onOpenSettings} className={railButton} title="Settings" aria-label="Settings"><IoSettingsOutline size={25}/></button>
-        <button type="button" onClick={onOpenAccount} className={railButton} title="Account" aria-label="Account"><IoPersonCircleOutline size={25}/></button>
+        <button type="button" onClick={onOpenSettings} className={railButton} title="Settings" aria-label="Settings"><IoSettingsOutline size={30}/></button>
+        <button type="button" onClick={onOpenAccount} className={railButton} title="Account" aria-label="Account">
+          <AccountAvatar account={account} profile={accountProfile} size = {35} />
+        </button>
       </div>
     </nav>
     {isOpen && <button onClick={onClose} className="absolute inset-y-0 left-14 z-30 bg-black/30 xl:hidden" style={{ right: 0 }} />}

@@ -3926,6 +3926,8 @@ const handleAnimationComplete = () => {
             onNewChat={newChat}
             onDeleteSession={deleteSession}
             signedIn={signedIn}
+            account={account}
+            accountProfile={accountProfile}
             workspaceRoot={workspaceRoot}
             recentProjects={recentFolders}
             onOpenWorkspace={() => void openWorkspaceFolder()}

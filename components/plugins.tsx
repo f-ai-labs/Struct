@@ -438,6 +438,9 @@ export default function PluginsPanel({ isOpen = false, onClose = () => {}, inlin
 
   const content = view === "picker" ? (   
      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 w-full items-start">
+       <p className="col-span-full m-0 text-[10px] leading-4 text-[var(--text-muted)]">
+         Integration names and logos belong to their respective owners. Struct is not affiliated with or endorsed by listed third-party services.
+       </p>
       
       {/* <p className="m-0 mb-1 text-[11px] leading-4 text-[var(--text-muted)]">
         //{t("plugins.eachUnlocks")}

@@ -167,3 +167,7 @@ scripts/       Dev + packaging scripts (electron-dev, desktop-build, release not
 ## License
 
 Released under the [MIT](LICENSE). See the website for end-user terms.
+
+Repository legal documents: [Privacy Policy](PRIVACYPOLICY.MD), [Terms of Use](TERMSOFUSE.md),
+and [EULA](EULA.md). Third-party image and brand-use provenance is tracked in
+[ASSET_PROVENANCE.md](ASSET_PROVENANCE.md).

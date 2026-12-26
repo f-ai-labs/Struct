@@ -19,7 +19,7 @@ export default function InfoPanel({ isOpen, onClose }: InfoPanelProps) {
       <div className="w-full max-w-md rounded-lg border border-(--border-strong) bg-(--bg-panel) p-5">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="m-0 text-[13px] font-medium text-[var(--text-primary)]">Privacy Policies</h2>
+            <h2 className="m-0 text-[13px] font-medium text-[var(--text-primary)]">Legal Policies</h2>
             <p className="m-0 text-[11px] text-[var(--text-muted)]">F-AI</p>
           </div>
           <button
@@ -30,7 +30,7 @@ export default function InfoPanel({ isOpen, onClose }: InfoPanelProps) {
           </button>
         </div>
 
-        <div className="mt-4">
+        <div className="mt-4 space-y-2">
           <ActionButton
             icon={<IoInformationCircle size={15} />}
             onClick={async () => {
@@ -40,8 +40,32 @@ export default function InfoPanel({ isOpen, onClose }: InfoPanelProps) {
                 reportError(error);
               }
             }}
-            label="View our Policies"
-            sublabel="If you have any concerns about our policies, please contact us"
+            label="Privacy Policy and Terms"
+            sublabel="View the canonical hosted policies"
+          />
+          <ActionButton
+            icon={<IoInformationCircle size={15} />}
+            onClick={async () => {
+              try {
+                await openUrl("https://github.com/f-ai-labs/Struct/blob/main/TERMSOFUSE.md");
+              } catch (error) {
+                reportError(error);
+              }
+            }}
+            label="Repository Terms"
+            sublabel="View the repository Terms of Use"
+          />
+          <ActionButton
+            icon={<IoInformationCircle size={15} />}
+            onClick={async () => {
+              try {
+                await openUrl("https://github.com/f-ai-labs/Struct/blob/main/EULA.md");
+              } catch (error) {
+                reportError(error);
+              }
+            }}
+            label="End User License Agreement"
+            sublabel="View the repository EULA"
           />
         </div>
 
