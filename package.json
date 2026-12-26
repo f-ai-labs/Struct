@@ -1,7 +1,7 @@
 {
   "name": "struct",
   "private": true,
-  "version": "1.21.0",
+  "version": "1.22.0",
   "desktopName": "com.lumorixstudios.agenticcoder",
   "description": "Struct - AI coding agent in a single native window, built by F-AI",
   "author": "F-AI<madhusudhant207@gmail.com>",
