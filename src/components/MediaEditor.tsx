@@ -834,7 +834,7 @@ export default function MediaEditor({
         const frame = await extractFrame(path, 0).catch(() => null);
         frameUrlRef.current = frame;
         setFrameUrl(frame);
-        if (docRef.current?.path === path) setMsg("Video ready — drag on the filmstrip to scrub; set trim points and export.");
+        if (docRef.current?.path === path) setMsg("Video ready");
         return next;
       }
       throw new Error(`Unsupported file type ".${ext}" — open an image (${IMAGE_EXTS.join(", ")}) or video (${VIDEO_EXTS.join(", ")}).`);
@@ -2097,7 +2097,7 @@ export default function MediaEditor({
               className="media-stage-fullscreen m-auto flex h-full max-h-full w-full max-w-5xl flex-col gap-3"
             >
               <div
-                className={`flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded bg-black/50 ${isPanning ? "cursor-grabbing" : "cursor-grab"}`}
+                className={`flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl bg-black/50 ${isPanning ? "cursor-grabbing" : "cursor-grab"}`}
                 onPointerDown={(e) => beginPan(e)}
                 onDoubleClick={resetOffset}
                 title="Drag to move the video in the stage (double-click re-centers)"
@@ -2123,7 +2123,7 @@ export default function MediaEditor({
                     }
                   }}
                   style={{ filter: videoCssFilter }}
-                  className="h-full w-auto max-w-full object-contain"
+                  className="h-full w-auto max-w-full object-contain "
                   aria-label="Video preview"
                 />
               ) : frameUrl ? (
@@ -2340,11 +2340,11 @@ export default function MediaEditor({
           </div>
         )}
 
-        {/* Sidebar */}
+        {/* Sidebar  for image files lol it says {img &&*/}
         {img && !sidebarHidden && (
           <div
             style={{ width: sidebarW }}
-            className="flex min-h-0 shrink-0 flex-col gap-4 overflow-y-auto [overscroll-behavior:contain] border border-(--border) rounded-3xl p-3"
+            className="flex min-h-0 shrink-0 flex-col gap-4 overflow-y-auto [overscroll-behavior:contain] bg-(--fill-1) py-3 px-6 rounded-3xl p-3"
           >
             <div className={groupClass("crop")}>
             <div id="ed-tool">
@@ -2451,7 +2451,7 @@ export default function MediaEditor({
 
             <div className={groupClass("adjust")}>
             <div className="flex flex-col gap-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">Light &amp; white balance</div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">W/B</div>
               {<DocSlider label="Exposure" value={img.exposure} min={-3} max={3} step={0.1} onChange={(v) => patchImage({ exposure: v })} unit=" EV" onCommitStart={commitStart} onCommitEnd={commitEnd} />}
               {<DocSlider label="Temperature" value={img.temperature} min={-100} max={100} step={1} onChange={(v) => patchImage({ temperature: v })} onCommitStart={commitStart} onCommitEnd={commitEnd} />}
               {<DocSlider label="Tint" value={img.tint} min={-100} max={100} step={1} onChange={(v) => patchImage({ tint: v })} onCommitStart={commitStart} onCommitEnd={commitEnd} />}
@@ -2805,7 +2805,7 @@ export default function MediaEditor({
         {vid && !sidebarHidden && (
           <div
             style={{ width: sidebarW }}
-            className="flex min-h-0 shrink-0 flex-col gap-3 overflow-y-auto [overscroll-behavior:contain] border-l border-(--border) p-3"
+            className="flex min-h-0 shrink-0 flex-col gap-3 overflow-y-auto [overscroll-behavior:contain] bg-(--fill-1) rounded-2xl p-3"
           >
             <div className={groupClass("trim")}>
             <div id="ed-vtrim" className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">Trim</div>
