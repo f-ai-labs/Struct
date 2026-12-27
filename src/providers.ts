@@ -906,7 +906,8 @@ export const PROVIDERS: Record<ProviderId, ProviderSpec> = {
     "greenpt",
     "GreenPT",
     "https://api.greenpt.ai/v1",
-    "glm-5.3-flash",
+    "deepseek-v4.1-flash-1214",
+    "Use glm-5.4 with API credits or keep the default for plan access.",
   ),
   together: openAiCompatibleProvider(
     "together",
