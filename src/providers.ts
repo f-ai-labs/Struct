@@ -902,6 +902,13 @@ export const PROVIDERS: Record<ProviderId, ProviderSpec> = {
     "https://api.mistral.ai/v1",
     "mistral-small-latest",
   ),
+  greenpt: openAiCompatibleProvider(
+    "greenpt",
+    "GreenPT",
+    "https://api.greenpt.ai/v1",
+    "deepseek-v4.1-flash-1214",
+    "Use glm-5.4 with API credits or keep the default for plan access.",
+  ),
   together: openAiCompatibleProvider(
     "together",
     "Together AI",

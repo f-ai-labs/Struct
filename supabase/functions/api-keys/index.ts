@@ -70,7 +70,7 @@ async function decrypt(blob64: string): Promise<string> {
 
 const ALLOWED_PROVIDERS = new Set([
   "openai", "openrouter", "freellmapi", "groq", "nvidia",
-  "deepseek", "mistral", "together", "fireworks", "cerebras",
+  "deepseek", "mistral", "greenpt", "together", "fireworks", "cerebras",
   "perplexity", "xai", "deepinfra", "sambanova",
   "anthropic", "google", "vercel", "huggingface", "custom",
 ]);

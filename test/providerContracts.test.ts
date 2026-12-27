@@ -15,6 +15,18 @@ describe("provider contracts", () => {
     );
   });
 
+  it("uses the GreenPT EU chat endpoint with a required API key", () => {
+    const spec = providerById("greenpt");
+    const settings = { ...DEFAULT_SETTINGS, baseUrl: spec.defaultBaseUrl };
+    expect(spec.buildUrl(settings)).toBe("https://api.greenpt.ai/v1/chat/completions");
+    expect(spec.defaultModel).toBe("deepseek-v4.1-flash-1214");
+    expect(spec.buildBody({ ...settings, model: "glm-5.4" }, [])).toMatchObject({
+      model: "glm-5.4",
+    });
+    expect(spec.validateAuth("")).not.toBeNull();
+    expect(spec.validateAuth("test-key")).toBeNull();
+  });
+
   for (const option of PROVIDER_OPTIONS) {
     describe(option.id, () => {
       const base = providerById(option.id);
