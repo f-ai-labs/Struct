@@ -93,7 +93,7 @@ For website previews, agents can start a development server with `run_command`'s
 `background: true` option, then open its localhost URL in the in-app browser.
 
 Provider presets include OpenAI, OpenRouter, Groq, NVIDIA NIM, DeepSeek, Mistral,
-Together AI, Fireworks AI, Cerebras, Perplexity, xAI, DeepInfra, SambaNova,
+GreenPT, Together AI, Fireworks AI, Cerebras, Perplexity, xAI, DeepInfra, SambaNova,
 Anthropic, Google Gemini, Ollama, llama.cpp, and FreeLLMAPI. The router is bundled
 in the Struct desktop app. In AI settings, choose FreeLLMAPI, open its setup
 dashboard, add your own upstream provider keys, then copy its unified API key

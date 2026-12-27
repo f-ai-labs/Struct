@@ -34,6 +34,7 @@ export const BYOK_PROVIDERS = [
   "nvidia",
   "deepseek",
   "mistral",
+  "greenpt",
   "together",
   "fireworks",
   "cerebras",

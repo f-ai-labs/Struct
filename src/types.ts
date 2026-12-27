@@ -10,6 +10,7 @@ export type ProviderId =
   | "nvidia"
   | "deepseek"
   | "mistral"
+  | "greenpt"
   | "together"
   | "fireworks"
   | "cerebras"
