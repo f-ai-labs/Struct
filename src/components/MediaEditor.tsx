@@ -12,6 +12,8 @@
  * shows an ffmpeg filmstrip + extracted frames, with trim in/out exported
  * through ffmpeg — the same engine the media_* agent tools use.
  */
+//credits to reactbits.dev for the shinytext component
+import ShinyText from '../component/ShinyText';
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, openDialog, saveDialog } from "../native";
@@ -33,6 +35,7 @@ import { IoPauseOutline, IoPlay } from "react-icons/io5";
 import MatteScrubSlider from "./ui/matte-scrub-slider";
 import { Slider as SliderNumberFlow } from "./ui/slider-number-flow";
 import TrimRange, { type TrimPoints } from "./TrimRange";
+// import BorderBeam from "border-beam";
 
 const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"];
 const VIDEO_EXTS = ["mp4", "mov", "webm", "mkv", "avi", "m4v"];
@@ -2050,9 +2053,48 @@ export default function MediaEditor({
                
               </div>
               <div>
-                <p className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">v0.0.1</p>
+                <p className="m-0 text-[15px] font-semibold text-[var(--text-primary)]"><ShinyText
+                    text="v0.0.2"
+                    color="#b5b5b5"
+                    shineColor="#f80909"
+                    speed={2}
+                    shineWidth={40}
+                    softness={0.8}
+                    trigger="loop"
+                    delay={0}
+                    angle={120}
+                    bands={1}
+                    glow={2}
+                    direction="right"
+                    easing="smooth"
+                    yoyo={false}
+                    followPointer={false}
+                    pauseOnHover={false}
+                    disabled={false}
+                  /></p>
                 <p className="m-0 mt-1 text-[12px] leading-5 text-[var(--text-muted)]">
-                 not perfected yet but decent enough
+                  {/* <BorderBeam size = "line">  */}
+                  
+                 <ShinyText
+                        text="Not perfected yet but decent"
+                        color="#f6eeee"
+                        shineColor="#0ddf37"
+                        speed={2}
+                        shineWidth={40}
+                        softness={0.8}
+                        trigger="loop"
+                        delay={0}
+                        angle={120}
+                        bands={1}
+                        glow={0}
+                        direction="left"
+                        easing="smooth"
+                        yoyo={false}
+                        followPointer={false}
+                        pauseOnHover={false}
+                        disabled={false}
+                      />
+                 {/* </BorderBeam> */}
                 </p>
               </div>
               {/* <div className="flex flex-wrap items-center justify-center gap-2">
