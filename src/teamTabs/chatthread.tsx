@@ -34,7 +34,7 @@ import {
 } from "./assis";
 import { runTeamAgentReply, targetsAgent } from "./agentinteg";
 import AgenticActivity from "../components/AgenticActivity";
-import type { AgenticActivity as AgenticActivityType } from "../agentic";
+import type { AgenticActivity as AgenticActivityType, EditorContext } from "../agentic";
 import ThinkingIndicator from "../../components/ThinkingIndicator";
 import AIComposer, { type ComposerModel } from "../components/ui/ai-prompt-composer";
 import { buildAttachmentContext, pickFiles, pickFolder } from "../lib/attachments";
@@ -64,6 +64,8 @@ interface Props {
   members?: TeamMember[];
   composerModels?: ComposerModel[];
   onModelChange?: (key: string) => void;
+  workspaceRoot?: string | null;
+  editor?: EditorContext;
   canManageMembers?: boolean;
   onInviteMember?: (email: string) => Promise<void>;
   onRemoveMember?: (member: TeamMember) => void;
@@ -108,6 +110,8 @@ export default function ChatThread({
   members = [],
   composerModels,
   onModelChange,
+  workspaceRoot,
+  editor,
   canManageMembers = false,
   onInviteMember,
   onRemoveMember,
@@ -126,6 +130,7 @@ export default function ChatThread({
   const [agentActivities, setAgentActivities] = useState<AgenticActivityType[]>([]);
   const [pendingAgentActivity, setPendingAgentActivity] = useState<AgenticActivityType | null>(null);
   const agentApprovalRef = useRef<(approved: boolean) => void>(() => undefined);
+  const agentApprovalTimerRef = useRef<number | undefined>(undefined);
   const [forking, setForking] = useState(false);
   const [burstId, setBurstId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -150,6 +155,7 @@ export default function ChatThread({
     return () => {
       unsubscribe();
       agentAbortRef.current?.abort();
+      window.clearTimeout(agentApprovalTimerRef.current);
       agentApprovalRef.current(false);
     };
   }, [reload, thread.id]);
@@ -158,6 +164,14 @@ export default function ChatThread({
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, thread.id]);
+
+  // Keep a pending tool approval in view instead of letting it sit unseen
+  // below the fold while the agent waits.
+  useEffect(() => {
+    if (!pendingAgentActivity) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [pendingAgentActivity]);
 
   const { topLevel, childrenByParent } = useMemo(() => {
     const byId = new Map(messages.map((m) => [m.id, m]));
@@ -262,6 +276,8 @@ export default function ChatThread({
         team,
         threadTitle: thread.title,
         messages: context,
+        workspaceRoot,
+        editor,
         signal: controller.signal,
         onActivity: (activity) =>
           setAgentActivities((prev) => {
@@ -274,6 +290,14 @@ export default function ChatThread({
           new Promise<boolean>((resolve) => {
             agentApprovalRef.current = resolve;
             setPendingAgentActivity(activity);
+            // Never wait forever: an unseen approval would hang the agent
+            // (and the queued-message flush) indefinitely. Auto-deny.
+            window.clearTimeout(agentApprovalTimerRef.current);
+            agentApprovalTimerRef.current = window.setTimeout(() => {
+              agentApprovalRef.current(false);
+              setPendingAgentActivity(null);
+              setError("Tool approval timed out after 2 minutes — denied. Ask the agent again if you still want it.");
+            }, 120_000);
           }),
       });
       const agentMessage = await postThreadMessage({
@@ -366,6 +390,7 @@ export default function ChatThread({
   };
 
   const resolveAgentApproval = (approved: boolean) => {
+    window.clearTimeout(agentApprovalTimerRef.current);
     agentApprovalRef.current(approved);
     setPendingAgentActivity(null);
   };

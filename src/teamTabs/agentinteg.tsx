@@ -16,7 +16,7 @@
  */
 
 import type { AISettings, Message } from "../types";
-import { buildAuthHeaders, getProviderSpec } from "../providers";
+import { buildAuthHeaders, getProviderSpec, nativeToolsUnsupported } from "../providers";
 import { providerFetch } from "../providerConnection";
 import { compactHistory, conserveAgentHistory } from "../historyCompaction";
 import { quickContextLimit } from "../contextLimits";
@@ -28,10 +28,17 @@ import {
   isToolName,
   nativeAccToCalls,
   parseToolCalls,
+  TOOL_JSON_SCHEMAS,
+  toolCategory,
   type AgenticActivity,
+  type EditorContext,
   type NativeToolAcc,
   type ToolCall,
 } from "../agentic";
+import { getProjectContext } from "../projectIndex";
+import { isHiggsfieldConnected } from "../higgsfield";
+import { DEFAULT_TOOL_PERMISSIONS } from "../types";
+import { invoke } from "../native";
 import type { Team, ThreadMessage } from "./assis";
 
 /** Google's streaming endpoint differs from its one-shot endpoint. */
@@ -98,6 +105,10 @@ export interface TeamAgentRunOptions {
   signal?: AbortSignal;
   onActivity?: (activity: AgenticActivity) => void;
   onApproval?: (activity: AgenticActivity) => Promise<boolean>;
+  /** Open project folder — tools resolve paths against it (same as main chat). */
+  workspaceRoot?: string | null;
+  /** Live editor tabs/buffers, so reads/edits hit unsaved content too. */
+  editor?: EditorContext;
 }
 
 /**
@@ -111,6 +122,25 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
     throw new Error(`Add an API key for ${spec.label} in Settings before asking the team agent.`);
   }
 
+  // Same project map the main agent gets, so Teams coding tasks start from
+  // the real file tree instead of guessing from the thread text.
+  let projectMap = "";
+  if (opts.workspaceRoot) {
+    try {
+      projectMap = await getProjectContext(opts.workspaceRoot);
+    } catch {
+      try {
+        const entries = await invoke<Array<{ name: string; is_dir: boolean }>>("fs_list_dir", {
+          path: opts.workspaceRoot,
+        });
+        const names = entries.map((e) => (e.is_dir ? `${e.name}/` : e.name));
+        projectMap = `Workspace root: ${opts.workspaceRoot}\nEntries: ${names.slice(0, 25).join(", ")}\n`;
+      } catch {
+        projectMap = "";
+      }
+    }
+  }
+
   const persona = [
     opts.settings.systemPrompt,
     "",
@@ -118,9 +148,15 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
     team.description ? `Team: ${team.description}` : "",
     team.agentInstructions ? `Your team instructions:\n${team.agentInstructions}` : "",
     `Current thread: "${opts.threadTitle}". Other people (and you, in earlier turns) are posting in it; their names prefix their messages.`,
-    "Reply as the agent participant in this thread: concise, helpful, and addressed to the team.",
-    "",
-    agenticSystemPrompt(null),
+    "Reply as the agent participant in this thread: concise, helpful, and addressed to the team. " +
+      "When asked to fix, debug, or build something, actually open the relevant files with your tools first, make the edit, and verify (type-check/tests) before replying — do not just describe likely UI issues from the thread text.",
+    projectMap || undefined,
+    agenticSystemPrompt(
+      opts.workspaceRoot ?? null,
+      opts.editor,
+      undefined,
+      !nativeToolsUnsupported(opts.settings),
+    ),
   ]
     .filter(Boolean)
     .join("\n");
@@ -150,10 +186,34 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
   }
 
   const endpoint = nonStreamingUrl(spec.id, spec.buildUrl(settings));
-  for (let round = 0; round < 8; round++) {
+  // Same schema diet as the main loop: don't offer denied/disconnected tools.
+  const excludedTools: string[] = [];
+  {
+    const allowance = opts.settings.toolAllowance ?? "all";
+    if (allowance === "read-only") {
+      for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+        if (name !== "spawn_agents" && isDestructive(name)) excludedTools.push(name);
+      }
+    } else if (allowance === "all") {
+      const perms = opts.settings.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS;
+      for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+        const category = toolCategory(name);
+        if (category !== "other" && perms[category] === false) excludedTools.push(name);
+      }
+    }
+    if (!isHiggsfieldConnected()) {
+      for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+        if (name.startsWith("higgsfield_")) excludedTools.push(name);
+      }
+    }
+  }
+  for (let round = 0; round < 16; round++) {
     if (signal?.aborted) throw new Error("aborted");
+    // Re-compact every round (like the main loop) so tool outputs from
+    // earlier rounds don't bloat the resend on later rounds.
+    history = compactThreadHistory(history, settings)[0];
     const body = {
-      ...(spec.buildBody(settings, history, { enableTools: true, maxOutputTokens: 2048 }) as Record<
+      ...(spec.buildBody(settings, history, { enableTools: true, maxOutputTokens: 2048, excludedTools }) as Record<
         string,
         unknown
       >),
@@ -232,10 +292,12 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
         history.push({ role: "tool", content: "Tool denied.", toolCallId: id, toolName: call.name });
         continue;
       }
-      const result = await executeTool(call.name, call.arguments, null, {
-        openPaths: [],
-        activePath: null,
-      });
+      const result = await executeTool(
+        call.name,
+        call.arguments,
+        opts.workspaceRoot ?? null,
+        opts.editor,
+      );
       onActivity?.({
         ...activity,
         status: result.ok ? "done" : "error",
@@ -246,7 +308,12 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
       });
       history.push({
         role: "tool",
-        content: result.output,
+        // Cap what gets resent on later rounds; the full output already
+        // went to the activity feed above.
+        content:
+          result.output.length > 6000
+            ? `${result.output.slice(0, 6000)}\n…[truncated]`
+            : result.output,
         toolCallId: id,
         toolName: call.name,
         images: result.images,

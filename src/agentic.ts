@@ -1341,7 +1341,8 @@ export function ingestNativeChunk(json: unknown, acc: NativeToolAcc[]): void {
 export function agenticSystemPrompt(
   workspaceRoot?: string | null,
   editor?: EditorContext,
-  mcpTools?: Array<{ server: string; tool: string; description: string; signature?: string }>
+  mcpTools?: Array<{ server: string; tool: string; description: string; signature?: string }>,
+  nativeTools = false
 ): string {
   const ws = workspaceRoot
     ? `Workspace root: ${workspaceRoot}\nPrefer paths relative to this root. Absolute paths also work.\n`
@@ -1361,7 +1362,7 @@ export function agenticSystemPrompt(
           mcpTools.map(t => `- \`${t.server}_${t.tool}\`: ${t.description}${t.signature ? `\n  ${t.signature}` : ""}`).join("\\n");
   }
 
-  return `${AGENTIC_PROMPT}\\n\\n${ws}${ed}${mcp}`;
+  return `${nativeTools ? agenticPromptForNativeTools() : AGENTIC_PROMPT}\\n\\n${ws}${ed}${mcp}`;
 }
 
 /** True when running inside the Electron desktop shell (native bridge present). */
@@ -4147,6 +4148,14 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
 export const AGENTIC_PROMPT = `
 You are Struct, a helpful AI assistant with REAL tool access. You CAN search the web, read files, and run commands — through tool calls. NEVER claim you lack internet or system access: if a tool below covers the request, USE it.
 
+## Debugging protocol (bugs, failures, "fix this")
+1. Reproduce or observe the failure first (read the error, run the failing check) — do not guess from the surface.
+2. Find the exact code path: search_files for the symbol/route, then read_file_range on the specific lines. Do not skim whole files when a range will do.
+3. Make the smallest edit that addresses the root cause. Do not refactor unrelated code.
+4. Re-run the exact failing check (type-check, test, or command). If it still fails, read the NEW error and iterate on the cause — do not repeat a fix that already failed.
+5. If the same approach fails twice, stop and change approach or report the blocker with evidence. Never endlessly retry, re-read identical files, or describe likely causes you did not verify.
+6. Batch independent calls (multiple reads/searches) into ONE tool block — one call per round wastes turns. Prefer read_file_range over whole files, and search_files over listing folders.
+
 ## AVAILABLE TOOLS
 Web:
 - \`web_search(query)\` — search the web for live info, news, docs, latest versions.
@@ -4221,6 +4230,23 @@ For website previews, start the dev server with \`run_command(..., background=tr
 - Be concise. Do not narrate your plan or repeat information already given.
 - For code changes, run an appropriate focused verification before finishing.
 `.trim();
+
+/**
+ * Prompt variant for providers that receive native tool schemas: the
+ * AVAILABLE TOOLS catalog duplicates every schema that is already sent
+ * structurally on each request, so drop it (keeps the debugging protocol
+ * and HOW TO ACT sections). Text-only models keep the full catalog.
+ */
+export function agenticPromptForNativeTools(): string {
+  const start = AGENTIC_PROMPT.indexOf("## AVAILABLE TOOLS");
+  const end = AGENTIC_PROMPT.indexOf("## HOW TO ACT", start);
+  if (start < 0 || end < 0) return AGENTIC_PROMPT;
+  return (
+    AGENTIC_PROMPT.slice(0, start) +
+    "## AVAILABLE TOOLS\nTool schemas are attached to this request — call them natively.\n\n" +
+    AGENTIC_PROMPT.slice(end)
+  );
+}
 
 /** Generate a unique activity id. */
 export function activityId(): string {

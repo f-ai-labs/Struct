@@ -74,6 +74,15 @@ function creds(): HiggsfieldStore {
   );
 }
 
+export function isHiggsfieldConnected(): boolean {
+  try {
+    creds();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function disconnectHiggsfield(): void {
   try {
     localStorage.removeItem(STORE_KEY);

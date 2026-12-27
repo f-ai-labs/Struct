@@ -45,6 +45,7 @@ import {
 } from "./assis";
 import ChatThread from "./chatthread";
 import type { ComposerModel } from "../components/ui/ai-prompt-composer";
+import type { EditorContext } from "../agentic";
 import { UserProfileSheet, type ProfileSheetTarget } from "./userprofile";
 
 const panelClass = "py-3";
@@ -116,11 +117,15 @@ function CollaborativeTab({
   onOpenChat,
   composerModels,
   onModelChange,
+  workspaceRoot,
+  editor,
 }: {
   settings: AISettings;
   onOpenChat?: () => void;
   composerModels?: ComposerModel[];
   onModelChange?: (key: string) => void;
+  workspaceRoot?: string | null;
+  editor?: EditorContext;
 }) {
   const [userId, setUserId] = useState<string | null>(null);
   const [userName, setUserName] = useState("You");
@@ -824,6 +829,8 @@ function CollaborativeTab({
               members={members}
               composerModels={composerModels}
               onModelChange={onModelChange}
+              workspaceRoot={workspaceRoot}
+              editor={editor}
               canManageMembers={isOwner}
               onInviteMember={handleInviteMember}
               onRemoveMember={(member) => void handleRemoveMember(member)}

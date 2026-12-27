@@ -155,6 +155,10 @@ export interface BuildBodyOptions {
    * instead of functionCall parts (self-healing fallback when the Gemini API
    * rejects replayed calls missing their thought_signature). */
   forceTextTools?: boolean;
+  /** Tool names to omit from the schemas sent this request (disabled
+   *  categories, destructive tools in read-only mode, disconnected plugins).
+   *  Offering tools the loop would deny anyway wastes tokens every round. */
+  excludedTools?: string[];
 }
 
 /** Conservative cross-provider budgets for the PromptBar effort selector. */
@@ -175,9 +179,16 @@ export function outputTokensForEffort(effort: string | undefined): number {
   }
 }
 
+function excludedToolSet(opts?: BuildBodyOptions): Set<string> {
+  return new Set(opts?.excludedTools ?? []);
+}
+
 function openAiTools(opts?: BuildBodyOptions): object[] {
+  const excluded = excludedToolSet(opts);
   return [
-    ...OPENAI_TOOLS,
+    ...OPENAI_TOOLS.filter(
+      (t) => !excluded.has((t as { function: { name: string } }).function.name),
+    ),
     ...(opts?.additionalTools ?? []).map((tool) => ({
       type: "function" as const,
       function: tool,
@@ -186,8 +197,9 @@ function openAiTools(opts?: BuildBodyOptions): object[] {
 }
 
 function anthropicTools(opts?: BuildBodyOptions): object[] {
+  const excluded = excludedToolSet(opts);
   return [
-    ...ANTHROPIC_TOOLS,
+    ...ANTHROPIC_TOOLS.filter((t) => !excluded.has(t.name)),
     ...(opts?.additionalTools ?? []).map((tool) => ({
       name: tool.name,
       description: tool.description,
@@ -197,8 +209,9 @@ function anthropicTools(opts?: BuildBodyOptions): object[] {
 }
 
 function geminiTools(opts?: BuildBodyOptions): object[] {
+  const excluded = excludedToolSet(opts);
   return [
-    ...GEMINI_FUNCTION_DECLARATIONS,
+    ...GEMINI_FUNCTION_DECLARATIONS.filter((t) => !excluded.has(t.name)),
     ...(opts?.additionalTools ?? []).map((tool) => ({
       name: tool.name,
       description: tool.description,

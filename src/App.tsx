@@ -70,6 +70,7 @@ import {
   subscribeMediaEditorOpen,
 } from "./mediaEditorState";
 import { aiEditImage, generateImageAny, generateVideoAny } from "./aiMedia";
+import { isHiggsfieldConnected } from "./higgsfield";
 import {
   contextLimitLabel,
   quickContextLimit,
@@ -100,6 +101,7 @@ import {
   outputTokensForEffort,
   PROVIDER_OPTIONS,
   providerById,
+  nativeToolsUnsupported,
 } from "./providers";
 import type { ProviderSpec } from "./providers";
 import { brandForAgent } from "./agentBrand";
@@ -109,6 +111,7 @@ import ReasoningPanel from "./components/ReasoningPanel";
 import PermissionMenu from "./components/PermissionMenu";
 import {
   AGENTIC_PROMPT,
+  agenticPromptForNativeTools,
   activityId,
   executeTool,
   formatToolResult,
@@ -120,6 +123,7 @@ import {
   stabilizeStreamingMarkdown,
   stripToolCalls,
   toolCategory,
+  TOOL_JSON_SCHEMAS,
   type NativeToolAcc,
   type ToolCall,
 } from "./agentic";
@@ -196,7 +200,7 @@ function truncateToolOutput(output: string): string {
   );
 }
 
-const MAX_TOOL_OUTPUT = 24000;
+const MAX_TOOL_OUTPUT = 12000;
 
 
 const sendFeedback = (feedback: "good" | "bad" | "report") => {
@@ -2153,7 +2157,7 @@ export default function App() {
         ? {
             systemPrompt: `${settings.systemPrompt}${runtimeIdentity}
 
-${AGENTIC_PROMPT}${settings.toolAllowance === "read-only" ? `
+${nativeToolsUnsupported(settings) ? AGENTIC_PROMPT : agenticPromptForNativeTools()}${settings.toolAllowance === "read-only" ? `
 
 Tool allowance: Read Only. Only inspect or search; do not attempt to modify files, run commands, or use MCP tools not explicitly declared read-only.` : ""}${promptSuffix ? `
 
@@ -2217,11 +2221,35 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
               ? { ...m, images: undefined }
               : m
           );
+    // Don't offer tools this turn would deny anyway (read-only destructive
+    // tools, disabled permission categories, disconnected Higgsfield) —
+    // every schema is resent on every round.
+    const excludedTools: string[] = [];
+    if (agentic) {
+      const allowance = settings.toolAllowance ?? "all";
+      if (allowance === "read-only") {
+        for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+          if (name !== "spawn_agents" && isDestructive(name)) excludedTools.push(name);
+        }
+      } else if (allowance === "all") {
+        const perms = settings.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS;
+        for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+          const category = toolCategory(name);
+          if (category !== "other" && perms[category] === false) excludedTools.push(name);
+        }
+      }
+      if (!isHiggsfieldConnected()) {
+        for (const name of Object.keys(TOOL_JSON_SCHEMAS)) {
+          if (name.startsWith("higgsfield_")) excludedTools.push(name);
+        }
+      }
+    }
     const buildBody = (h: Message[]) =>
       s.buildBody(effectiveSettings, h, {
         enableTools: agentic,
         additionalTools,
         maxOutputTokens: effortTokensRef.current,
+        excludedTools,
       });
     let body = buildBody(historyForModel);
 
@@ -2917,7 +2945,7 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
             return i > 0 ? p.slice(0, i) : p;
           };
           promptSuffix += `\nThe ACTIVE file the user is viewing: ${rel(activeTab.path)} (folder: ${dirOf(activeTab.path)}). Treat references to "this file" or "the current file" as this one. All relative paths resolve against this folder. Work ONLY on this file — do NOT browse, describe, or summarize other files/folders unless explicitly asked.`;
-          const MAX_INLINE = 8000;
+          const MAX_INLINE = 4000;
           const bodyText =
             activeTab.content.length <= MAX_INLINE
               ? activeTab.content
@@ -2934,7 +2962,7 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
       // Pinned files (from the Context menu) are injected verbatim so the
       // agent always has them available without needing to read them.
       if (pinnedPaths.length > 0) {
-        const MAX_PINNED = 8000;
+        const MAX_PINNED = 4000;
         for (const p of pinnedPaths) {
           const tab = editorTabsRef.current.find((t) => t.path === p);
           let content: string | null = tab ? tab.content : null;
@@ -3017,6 +3045,7 @@ MCP call rules:
       // calls all failed with identical signatures.
       let nudgeCount = 0;
       let failStreak = 0;
+      let dryRounds = 0;
       let lastFailSig = "";
       let lastToolCallSig = "";
       // Cumulative failures per tool NAME (across rounds). Catches models
@@ -3197,6 +3226,7 @@ MCP call rules:
           string,
           { ok: boolean; output: string; data?: unknown; images?: string[] }
         >();
+        const cacheHitKeys = new Set<string>();
 
         const toolPermissions = settings.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS;
         const isAllowedByToolAllowance = (name: string): boolean => {
@@ -3426,6 +3456,7 @@ MCP call rules:
           await Promise.all(
             readOnly.map(async ({ call, key }) => {
               const cached = readOnlyCache.get(key);
+              if (cached) cacheHitKeys.add(key);
               const result = cached ?? (await runToolCall(call));
               if (!cached) readOnlyCache.set(key, result);
               resultsByKey.set(key, result);
@@ -3636,6 +3667,19 @@ MCP call rules:
             ].join(", ")}. Do NOT call them again — use other tools, or summarize what you know and answer directly.`,
           });
         }
+        // Dry-round guard: three consecutive tool rounds with zero successes
+        // means the approach is stuck — stop instead of burning more rounds.
+        if (calls.length > 0 && !anySuccess) {
+          dryRounds++;
+          if (dryRounds >= 3) {
+            setError(
+              "Stopped after 3 tool rounds with no successful results — the current approach isn't working. Try rephrasing the task or check the target system."
+            );
+            break;
+          }
+        } else {
+          dryRounds = 0;
+        }
         if (
           bannedToolCalls >= BANNED_TOOL_CALL_LIMIT ||
           (totalFails >= 12 && totalSuccesses === 0)
@@ -3656,7 +3700,11 @@ MCP call rules:
           const result = resultsByKey.get(key);
           if (!result) continue;
           // Truncate large outputs before they enter the model's context.
-          const output = truncateToolOutput(result.output);
+          // Cache hits already returned their full output in an earlier
+          // round this turn — don't resend it at full size again.
+          const output = cacheHitKeys.has(key)
+            ? "[cached — identical result already returned earlier this turn]"
+            : truncateToolOutput(result.output);
           const images = result.images?.length ? result.images : undefined;
           if (images) resultImages.push(...images);
           if (native) {
@@ -4306,6 +4354,13 @@ const handleAnimationComplete = () => {
                   onOpenChat={() => setMainView("chat")}
                   composerModels={promptModels}
                   onModelChange={handlePromptModelChange}
+                  workspaceRoot={workspaceRoot}
+                  editor={{
+                    openPaths: editorTabs.map((t) => t.path),
+                    activePath: activeEditorPath,
+                    getTabContent: (p) =>
+                      editorTabsRef.current.find((t) => t.path === p)?.content ?? null,
+                  }}
                 />
               </div>
             )}
