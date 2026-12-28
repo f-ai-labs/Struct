@@ -4669,6 +4669,12 @@ const handleAnimationComplete = () => {
                           const lastQuestion =
                             lastUserIdx >= 0 ? (messages[lastUserIdx].content || "").trim() : "";
                           const acts = activities.filter((a) => a.messageIndex === lastIdx).slice(-3);
+                          // A native tool-only round may not have streamed an
+                          // assistant bubble yet, so its planned message index
+                          // can be one past `lastIdx`. There is only one active
+                          // approval at a time; keep it reachable from this
+                          // reply panel even before that bubble is committed.
+                          const replyApproval = pendingApproval;
                           return (
                             <div
                               ref={replyPanelRef}
@@ -4721,25 +4727,14 @@ const handleAnimationComplete = () => {
                                   You: {lastQuestion.slice(0, 160)}
                                 </div>
                               )}
-                              {acts.length > 0 && (
-                                <div className="mb-1.5 flex flex-col gap-0.5">
-                                  {acts.map((a) => (
-                                    <div key={a.id} className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                                      <span
-                                        className={`h-1 w-1 rounded-full ${
-                                          a.status === "done"
-                                            ? "bg-emerald-400"
-                                            : a.status === "error"
-                                              ? "bg-red-400"
-                                              : a.status === "running"
-                                                ? "animate-pulse bg-amber-400"
-                                                : "bg-zinc-400"
-                                        }`}
-                                      />
-                                      <span className="font-mono">{a.tool}</span>
-                                      <span>{a.status}</span>
-                                    </div>
-                                  ))}
+                              {(acts.length > 0 || replyApproval) && (
+                                <div className="mb-1.5 max-h-56 overflow-y-auto">
+                                  <AgenticActivity
+                                    items={acts}
+                                    pending={replyApproval}
+                                    onApprove={handleApproveTool}
+                                    onDeny={handleDenyTool}
+                                  />
                                 </div>
                               )}
                               <div
