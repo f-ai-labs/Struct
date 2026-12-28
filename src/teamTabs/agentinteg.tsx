@@ -30,6 +30,9 @@ import {
   parseToolCalls,
   TOOL_JSON_SCHEMAS,
   toolCategory,
+  toolTimeoutMs,
+  validateToolArgs,
+  withToolTimeout,
   type AgenticActivity,
   type EditorContext,
   type NativeToolAcc,
@@ -287,17 +290,50 @@ export async function runTeamAgentReply(opts: TeamAgentRunOptions): Promise<stri
         status: "running",
       };
       onActivity?.(activity);
-      if (isDestructive(call.name) && !(await onApproval?.(activity))) {
+      // Same anti-hallucination gate as the main loop: malformed/incomplete
+      // calls are fed back for correction, never executed.
+      const argError = validateToolArgs(call.name, call.arguments);
+      if (argError) {
+        onActivity?.({ ...activity, status: "error", error: argError });
+        history.push({ role: "tool", content: argError, toolCallId: id, toolName: call.name });
+        continue;
+      }
+      let approved = true;
+      if (isDestructive(call.name)) {
+        try {
+          // An approval dialog nobody answers must not park the Teams agent forever.
+          approved = Boolean(
+            await withToolTimeout(
+              Promise.resolve(onApproval?.(activity)),
+              120_000,
+              `approval for ${call.name}`,
+              signal,
+            ),
+          );
+        } catch {
+          approved = false;
+        }
+      }
+      if (isDestructive(call.name) && !approved) {
         onActivity?.({ ...activity, status: "denied", error: "Denied in Teams." });
         history.push({ role: "tool", content: "Tool denied.", toolCallId: id, toolName: call.name });
         continue;
       }
-      const result = await executeTool(
-        call.name,
-        call.arguments,
-        opts.workspaceRoot ?? null,
-        opts.editor,
-      );
+      let result: Awaited<ReturnType<typeof executeTool>>;
+      try {
+        result = await withToolTimeout(
+          executeTool(call.name, call.arguments, opts.workspaceRoot ?? null, opts.editor),
+          toolTimeoutMs(call.name, call.arguments),
+          call.name,
+          signal,
+        );
+      } catch (e) {
+        if (signal?.aborted) throw new Error("aborted", { cause: e });
+        result = {
+          ok: false,
+          output: `Tool "${call.name}" failed: ${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
       onActivity?.({
         ...activity,
         status: result.ok ? "done" : "error",

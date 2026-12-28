@@ -16,7 +16,7 @@ import {
   supabaseUrl,
   supabaseAnonKey,
 } from "./supabase";
-import { emit } from "../native";
+import { emit, invoke, isNativeRuntime } from "../native";
 
 export type AuthProvider = "github" | "google";
 
@@ -296,7 +296,18 @@ function toNeoUser(
 }
 
 export function authErrorMessage(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
+  // Extract a readable message from Error instances AND plain-object shapes
+  // ({message}, {error_description}, nested {error:{message}}) — String(obj)
+  // would render the useless "[object Object]" users reported.
+  let msg = "";
+  if (err instanceof Error) msg = err.message;
+  else if (err && typeof err === "object") {
+    const o = err as Record<string, unknown>;
+    const nested = o.error && typeof o.error === "object" ? (o.error as Record<string, unknown>) : null;
+    const candidate = o.message ?? o.error_description ?? o.errorDescription ?? o.msg ?? nested?.message ?? nested?.error_description;
+    msg = typeof candidate === "string" && candidate.trim() ? candidate : "";
+  }
+  if (!msg) msg = typeof err === "string" ? err : "Unexpected sign-in error — try again.";
 
   // The anon key in .env is stale/rotated or the project was deleted —
   // GoTrue answers every request with "invalid API key". Say so directly.
@@ -320,9 +331,19 @@ export function authErrorMessage(err: unknown): string {
     return "This sign-in provider isn't enabled on your Supabase project yet — turn it on in Dashboard → Authentication → Sign In / Providers, then try again.";
   }
 
+  // GoTrue bounced the callback with error=server_error: the exchange
+  // between Supabase and the OAuth provider failed server-side. By far the
+  // most common cause is a Client ID/Secret mismatch in the dashboard
+  // (GitHub answers bad_verification_code and GoTrue maps it to server_error).
+  if (/server_error/.test(msg)) {
+    return (
+      `GitHub/Google sign-in failed on the server (${msg}). This almost always means the provider's Client Secret in Supabase Dashboard → Authentication → Providers doesn't match the OAuth app (GitHub rejected the code exchange). Re-copy the Client ID + Secret from the provider's OAuth app settings into Supabase, save, then try again. The full detail is in Dashboard → Logs → Auth.`
+    );
+  }
+
   // redirect_to rejected because it isn't in the allow list.
   if (/redirect/i.test(msg) && /(not allowed|not in|invalid|whitelist)/i.test(msg)) {
-    return "Your project's Redirect URLs allow list doesn't include this app's callback — add agenticcoder://auth/callback in Dashboard → Authentication → URL Configuration.";
+    return "Your project's Redirect URLs allow list doesn't include this app's callback — add http://127.0.0.1:43822/auth/callback and agenticcoder://auth/callback in Dashboard → Authentication → URL Configuration.";
   }
 
   // Auth server unreachable from this device (offline, DNS, firewall, revoked
@@ -517,10 +538,38 @@ export async function signInWithOAuth(provider: AuthProvider): Promise<string> {
   // check the user gets sent to the browser to read a raw JSON error page.
   if (await isProviderDisabled(provider)) throw new Error(providerDisabledMessage(provider));
 
+  // Prefer the loopback callback (127.0.0.1): the custom-scheme redirect
+  // (agenticcoder://…) only works if the project owner allowlisted it in the
+  // Supabase dashboard — otherwise GoTrue bounces the browser to the Site URL
+  // (typically http://localhost:3000) before GitHub/Google ever loads and the
+  // user concludes "login takes me to localhost". The main process runs a
+  // tiny loopback server for the callback and forwards it into this window;
+  // the PKCE exchange then completes right here. Fall back to the custom
+  // scheme only when the loopback port can't be opened (e.g. plain browser).
+  let redirectTo = oauthRedirectUrl();
+  if (!isNativeRuntime()) {
+    // Plain-browser dev preview: return to this origin (allowlisted as
+    // http://localhost:5173) — handleOAuthRedirect() picks the code up from
+    // window.location on load. The custom scheme can't complete in a browser.
+    try {
+      redirectTo = `${window.location.origin}/`;
+    } catch {
+      /* keep the custom-scheme fallback */
+    }
+  }
+  if (isNativeRuntime()) {
+    try {
+      const loopback = await invoke<{ port: number }>("oauth_loopback_start");
+      if (loopback?.port) redirectTo = `http://127.0.0.1:${loopback.port}/auth/callback`;
+    } catch {
+      /* port busy/unavailable — custom-scheme redirect remains the fallback */
+    }
+  }
+
   const { data, error } = await sb.auth.signInWithOAuth({
     provider,
     options: {
-      redirectTo: oauthRedirectUrl(),
+      redirectTo,
       skipBrowserRedirect: true, // we open the URL ourselves via the OS browser
     },
   });
@@ -560,14 +609,17 @@ export async function handleOAuthRedirect(rawUrl?: string): Promise<void> {
   }
   const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
   const queryParams = parsed.searchParams;
-  const hashError = hashParams.get("error") ?? hashParams.get("error_description");
-  const queryError = queryParams.get("error") ?? queryParams.get("error_description");
-  const providerError = hashError ?? queryError;
-  if (providerError) {
+  const errCode = queryParams.get("error") ?? hashParams.get("error");
+  const errDesc = queryParams.get("error_description") ?? hashParams.get("error_description");
+  if (errCode || errDesc) {
     // Supabase (or the OAuth provider) rejected the flow — wrong redirect URL
-    // allow-list, cancelled consent, disabled provider… Surface it instead of
-    // silently staying signed out (the classic "login always fails").
-    await broadcastAuthError(authErrorMessage({ message: providerError }));
+    // allow-list, cancelled consent, disabled provider, or a failed
+    // server-side code exchange (server_error: usually the provider's
+    // Client Secret in the dashboard doesn't match). Surface code AND
+    // description instead of silently staying signed out.
+    const detail = [errCode, errDesc].filter(Boolean).join(": ");
+    console.warn("[auth] OAuth callback error:", detail);
+    await broadcastAuthError(authErrorMessage({ message: detail }));
     return;
   }
   const hash = parsed.hash;
@@ -596,18 +648,25 @@ export async function handleOAuthRedirect(rawUrl?: string): Promise<void> {
       }
     } else {
       // PKCE flow: ?code=… — exchanged by supabase-js (verifier is in storage).
-      // NOTE: the verifier lives in this webview's storage. If the user
-      // started OAuth in a different window/profile (e.g. pressed GitHub in
-      // the main window but the IDE window consumed the deep link), the
-      // exchange fails with "code verifier missing". Broadcast + return so a
-      // sibling window with the verifier can complete it instead of every
-      // window failing silently.
-      const { error } = await sb.auth.exchangeCodeForSession(href);
+      // supabase-js v2.116 takes the RAW CODE (not the callback URL) as the
+      // first argument, plus the sb_flow_id slot when present — passing the
+      // whole href sends the URL as auth_code and the exchange always fails
+      // ("browser says signed in, app doesn't"). The verifier lives in the
+      // shared auth store, so whichever window/build completes the callback
+      // finds it.
+      const code = queryParams.get("code") ?? hashParams.get("code");
+      if (!code) {
+        await broadcastAuthError("That sign-in link was incomplete (no code) — try signing in again.");
+        return;
+      }
+      const flowId = queryParams.get("sb_flow_id") ?? hashParams.get("sb_flow_id");
+      const { error } = await sb.auth.exchangeCodeForSession(code, flowId ? { flowId } : undefined);
       if (error) {
         await broadcastAuthError(authErrorMessage(error));
         return;
       }
     }
+    if (isNativeRuntime()) void invoke("oauth_loopback_stop").catch(() => undefined);
     // Accounts created before the DB trigger existed still get a profile row.
     await ensureProfile().catch(() => undefined);
     clearLastAuthError();

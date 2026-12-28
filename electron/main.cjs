@@ -126,6 +126,55 @@ function spotifyOAuthListen() {
   })
 }
 
+/* Supabase/GitHub OAuth loopback callback (VS Code style). The custom-scheme
+ * redirect (agenticcoder://auth/callback) only works when the project owner
+ * allowlists it in the Supabase dashboard — otherwise GoTrue bounces the
+ * browser to the project's Site URL (usually http://localhost:3000) BEFORE
+ * GitHub ever loads, which looks like "login takes me to localhost". Loopback
+ * redirects to 127.0.0.1 are the reliable path: the browser lands here, we
+ * forward code/error into the app as a synthetic deep link, and the PKCE
+ * exchange completes in the very window that started sign-in. */
+const AUTH_OAUTH_PORT = 43822
+let authOAuthServer = null
+let authOAuthTimer = null
+let authStoreChain = Promise.resolve()   // serializes auth-session.json read-modify-write
+
+function authOAuthClose() {
+  if (authOAuthTimer) { clearTimeout(authOAuthTimer); authOAuthTimer = null }
+  if (authOAuthServer) { try { authOAuthServer.close() } catch {} ; authOAuthServer = null }
+}
+
+function authOAuthListen() {
+  if (authOAuthServer) return Promise.resolve({ port: AUTH_OAUTH_PORT })
+  return new Promise((resolve, reject) => {
+    const server = require('node:http').createServer((req, res) => {
+      let url
+      try { url = new URL(req.url || '/', 'http://127.0.0.1') } catch { res.writeHead(400); res.end(); return }
+      if (url.pathname !== '/auth/callback') { res.writeHead(404); res.end('Not found'); return }
+      const qs = url.search || ''
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><meta charset="utf-8"><title>Struct — sign in</title>' +
+        '<body style="font:14px system-ui;background:#1f1f1f;color:#eee;padding:40px;margin:0">' +
+        '<p style="font-weight:600">Signed in.</p>' +
+        '<p style="color:#aaa">You can close this tab and return to Struct.</p>')
+      // Hand the callback (code/error/state) to the renderer as a deep link;
+      // handleOAuthRedirect() completes the PKCE exchange there. Close the
+      // listener after forwarding — one sign-in, one callback.
+      sendDeepLink(`agenticcoder://auth/callback${qs}`)
+      authOAuthClose()
+    })
+    server.on('error', (e) => {
+      if (authOAuthServer === server) authOAuthServer = null
+      reject(new Error('Could not open the sign-in callback port 43822 (' + e.message + '). Is another sign-in already in progress?'))
+    })
+    server.listen(AUTH_OAUTH_PORT, '127.0.0.1', () => {
+      authOAuthServer = server
+      authOAuthTimer = setTimeout(authOAuthClose, 5 * 60 * 1000)
+      resolve({ port: AUTH_OAUTH_PORT })
+    })
+  })
+}
+
 function spotifyOAuthWait(a) {
   const timeoutSec = Math.max(30, Math.min(900, Number(a && a.timeoutSec) || 300))
   if (spotifyOAuthPending) { const p = spotifyOAuthPending; spotifyOAuthPending = null; return Promise.resolve(p) }
@@ -1747,6 +1796,60 @@ async function invokeB(cmd, a) {
     return true
   }
   if (cmd === 'run_command') return runCommand(a)
+  if (cmd === 'auth_session_get') {
+    // Shared auth storage: ONE file in the (already app-id-stabilized)
+    // userData dir, reachable from every renderer origin — dev servers on any
+    // port, the packaged file:// build, and every window. localStorage alone
+    // is per-origin, which logged users out whenever the port/build changed.
+    // Stores a {key: value} map covering the session AND the PKCE code
+    // verifier (OAuth started in one build must complete in another).
+    // Legacy format {value: string} (session only) is migrated on read.
+    try {
+      const raw = await readFile(join(app.getPath('userData'), 'auth-session.json'), 'utf8')
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && parsed.values && typeof parsed.values === 'object') return parsed.values
+      if (parsed && typeof parsed.value === 'string') return { 'struct-auth-session': parsed.value }
+      return {}
+    } catch { return {} }
+  }
+  if (cmd === 'auth_session_set') {
+    const key = String(a?.key || 'struct-auth-session')
+    const value = typeof a?.value === 'string' ? a.value : null
+    authStoreChain = authStoreChain.then(async () => {
+      const dir = app.getPath('userData')
+      const target = join(dir, 'auth-session.json')
+      const tmp = join(dir, `auth-session.json.tmp-${process.pid}`)
+      let values = {}
+      try {
+        const parsed = JSON.parse(await readFile(target, 'utf8'))
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.values && typeof parsed.values === 'object') values = parsed.values
+          else if (typeof parsed.value === 'string') values = { 'struct-auth-session': parsed.value }
+        }
+      } catch {}
+      if (value === null) delete values[key]
+      else values[key] = value
+      await writeFile(tmp, JSON.stringify({ values }), 'utf8')
+      await rename(tmp, target)
+    }).catch(() => {})
+    await authStoreChain
+    return true
+  }
+  if (cmd === 'oauth_loopback_start') return authOAuthListen()
+  if (cmd === 'oauth_loopback_stop') { authOAuthClose(); return true }
+  if (cmd === 'media_render_path') {
+    // Locate Struct's native Rust compositor (struct-media-render): packaged
+    // builds ship it via extraResources; dev builds use the cargo output.
+    const exe = process.platform === 'win32' ? 'struct-media-render.exe' : 'struct-media-render'
+    const cands = [
+      process.resourcesPath ? join(process.resourcesPath, 'media-render', exe) : null,
+      join(__dirname, '..', 'native', 'media-render', 'dist', exe),
+      join(__dirname, '..', 'native', 'media-render', 'target', 'release', exe),
+      join(__dirname, '..', 'native', 'media-render', 'target', 'debug', exe),
+    ].filter(Boolean)
+    for (const c of cands) { try { if (existsSync(c) && statSync(c).isFile()) return c } catch {} }
+    return null
+  }
   if (cmd === 'terminal_create') return termCreate(a)
   if (cmd === 'terminal_write') {
     const pr = terms.get(Number(a.id))
@@ -2031,7 +2134,14 @@ else {
 }
 if (gotLock) {
   app.whenReady().then(() => {
-    app.setAsDefaultProtocolClient(APP_PROTOCOL, process.execPath)
+    // Dev builds run via the Electron binary, so the protocol handler must
+    // pass the app path explicitly — registering bare `electron` opens a
+    // blank Electron window instead of Struct when a deep link arrives.
+    if (app.isPackaged) {
+      app.setAsDefaultProtocolClient(APP_PROTOCOL, process.execPath)
+    } else {
+      app.setAsDefaultProtocolClient(APP_PROTOCOL, process.execPath, [join(__dirname, '..')])
+    }
     // The in-app "Live" mirror uses getDisplayMedia once per session; pick the
     // primary screen so the OS only asks for permission a single time.
     try {

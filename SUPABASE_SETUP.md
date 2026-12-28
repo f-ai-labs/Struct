@@ -53,13 +53,16 @@ Dashboard → Authentication → URL Configuration:
 
 - Site URL: `http://localhost:5173` (dev) — production value doesn't matter
   for the desktop app.
-- Redirect URLs allow list — add **both**:
-  - `agenticcoder://auth/callback` (desktop OAuth + password recovery)
+- Redirect URLs allow list — add **all three**:
+  - `http://127.0.0.1:43822/auth/callback` (desktop OAuth — the app's loopback
+    callback server; this is the redirect the desktop app actually uses)
+  - `agenticcoder://auth/callback` (password-recovery emails + custom-scheme fallback)
   - `http://localhost:5173` (browser dev preview)
 
-Missing the first entry is the #1 OAuth failure: Supabase rejects
-`redirect_to` and the browser shows a raw error page instead of returning to
-the app.
+Missing the loopback entry is the #1 OAuth failure: Supabase rejects
+`redirect_to` and silently bounces the browser to the Site URL
+(`http://localhost:5173`/`localhost:3000`) — GitHub never even loads, which
+looks like "login takes me to localhost instead of the auth page".
 
 ## 4. Enable providers
 

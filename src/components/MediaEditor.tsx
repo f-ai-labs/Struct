@@ -15,7 +15,7 @@
 //credits to reactbits.dev for the shinytext component
 import ShinyText from '../component/ShinyText';
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke, openDialog, saveDialog } from "../native";
 import {
   consumePendingMediaPath,
@@ -30,6 +30,10 @@ import {
   type MediaEditorOps,
   type MediaEditorState,
   type MediaEditorVideoState,
+  VIDEO_EFFECT_IDS,
+  type OverlayAnim,
+  type VideoEffectId,
+  type VideoOverlay,
 } from "../mediaEditorState";
 import { IoPauseOutline, IoPlay } from "react-icons/io5";
 import MatteScrubSlider from "./ui/matte-scrub-slider";
@@ -43,6 +47,99 @@ const VIDEO_EXTS = ["mp4", "mov", "webm", "mkv", "avi", "m4v"];
 const extOf = (p: string) => (p.split(".").pop() ?? "").toLowerCase();
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const clamp01 = (v: number) => clamp(v, 0, 1);
+
+/** Effect preset labels for the chips in the Effects tab. */
+const EFFECT_LABELS: Record<VideoEffectId, string> = {
+  vignette: "Vignette",
+  grain: "Film grain",
+  glitch: "Glitch RGB",
+  pixelate: "Pixelate",
+  warm: "Warm",
+  cool: "Cool",
+  vintage: "Vintage",
+  sharpen: "Sharpen",
+  letterbox: "Letterbox 2.35:1",
+};
+
+const OVERLAY_ANIMS: OverlayAnim[] = ["none", "fade", "slide_up", "slide_left", "pop", "bounce"];
+
+/** Sanitize/clamp one overlay coming from agent ops or UI state. Returns null when unusable. */
+function sanitizeOverlay(raw: VideoOverlay, clipDur: number): VideoOverlay | null {
+  const dur = Math.max(0.5, clipDur);
+  const start = clamp(raw.startSecs ?? 0, 0, dur);
+  let end = clamp(raw.endSecs ?? start + 3, 0, dur);
+  if (end <= start) end = Math.min(dur, start + 0.5);
+  const anim = (a?: string): OverlayAnim | undefined =>
+    a && (OVERLAY_ANIMS as string[]).includes(a) ? (a as OverlayAnim) : undefined;
+  const base = { startSecs: start, endSecs: end, animIn: anim(raw.animIn), animOut: anim(raw.animOut) };
+  switch (raw.kind) {
+    case "text": {
+      const text = String(raw.text ?? "").trim();
+      if (!text) return null;
+      return {
+        ...base, kind: "text", text,
+        x: clamp01(raw.x ?? 0.5), y: clamp01(raw.y ?? 0.85),
+        size: clamp(raw.size || 0.055, 0.01, 0.6),
+        color: raw.color || "#ffffff",
+        bold: raw.bold === true,
+        bgColor: raw.bgColor || undefined,
+        bgOpacity: typeof raw.bgOpacity === "number" ? clamp01(raw.bgOpacity) : undefined,
+      };
+    }
+    case "shape":
+      return {
+        ...base, kind: "shape", shape: raw.shape === "line" ? "line" : "rect",
+        x: clamp01(raw.x ?? 0.1), y: clamp01(raw.y ?? 0.1),
+        width: clamp(raw.width || 0.3, 0.005, 1), height: clamp(raw.height || 0.2, 0.005, 1),
+        color: raw.color || "#ff3b30", filled: raw.filled !== false,
+        thickness: clamp(raw.thickness || 0.006, 0.001, 0.2),
+        opacity: clamp01(typeof raw.opacity === "number" ? raw.opacity : 1),
+      };
+    case "sticker": {
+      const emoji = String(raw.emoji ?? "").trim();
+      if (!emoji) return null;
+      return { ...base, kind: "sticker", emoji, x: clamp01(raw.x ?? 0.5), y: clamp01(raw.y ?? 0.5), size: clamp(raw.size || 0.12, 0.02, 1) };
+    }
+    case "image": {
+      const path = String(raw.path ?? "").trim();
+      if (!path) return null;
+      return {
+        ...base, kind: "image", path,
+        x: clamp01(raw.x ?? 0.7), y: clamp01(raw.y ?? 0.05),
+        width: clamp(raw.width || 0.3, 0.02, 1),
+        opacity: clamp01(typeof raw.opacity === "number" ? raw.opacity : 1),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+const sanitizeEffects = (ids: unknown): VideoEffectId[] =>
+  Array.isArray(ids)
+    ? [...new Set(ids.filter((i): i is VideoEffectId => typeof i === "string" && (VIDEO_EFFECT_IDS as string[]).includes(i)))]
+    : [];
+
+/** #rrggbb → ffmpeg 0xRRGGBB@alpha (alpha 0..1). Best-effort for named/short colors. */
+function ffmpegColor(color: string, alpha = 1): string {
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(color.trim());
+  const hex = m ? m[1] : "ffffff";
+  return alpha < 1 ? `0x${hex}@${alpha.toFixed(2)}` : `0x${hex}`;
+}
+
+const escDrawText = (t: string) =>
+  t.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "’").replace(/%/g, "\\%").replace(/\n/g, " ");
+
+/**
+ * Enter-animation progress 0..1 at clip-relative time `t` for window [s,e].
+ * Used to build ffmpeg expressions (fade alpha, slide offsets, pop scale).
+ */
+function animProgress(anim: OverlayAnim | undefined, tExpr: string, s: number, e: number, edge: "in" | "out"): string {
+  if (!anim || anim === "none") return "1";
+  const D = 0.5;
+  if (edge === "in") return `min(max((${tExpr}-${s})/${D},0),1)`;
+  return `min(max((${e}-${tExpr})/${D},0),1)`;
+}
 const isWindowsShell =
   typeof window !== "undefined" && window.neoDesktop?.platform === "win32";
 /** Quote for the shell run_command actually uses (PowerShell on Windows). */
@@ -506,6 +603,12 @@ export default function MediaEditor({
   });
   /** Live trim drag from TrimRange; committed to the document on release. */
   const [trimDraft, setTrimDraft] = useState<TrimPoints | null>(null);
+  /** Draft fields for adding a timed overlay from the Overlays tab. */
+  const [ovText, setOvText] = useState("");
+  const [ovEmoji, setOvEmoji] = useState("🔥");
+  const [ovImagePath, setOvImagePath] = useState("");
+  const [ovColor, setOvColor] = useState("#ffffff");
+  const [ovAnim, setOvAnim] = useState<OverlayAnim>("fade");
   const [textDraft, setTextDraft] = useState("");
   const [pathDraft, setPathDraft] = useState("");
   const [pathOpen, setPathOpen] = useState(false);
@@ -693,7 +796,7 @@ export default function MediaEditor({
 
   const probeVideo = useCallback(async (path: string) => {
     const res = await runShell(
-      `ffprobe -v error -show_entries format=duration:stream=codec_type,width,height -of json ${shQuote(path)}`,
+      `ffprobe -v error -show_entries format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate -of json ${shQuote(path)}`,
       30,
     );
     if (res.exitCode !== 0) {
@@ -701,13 +804,21 @@ export default function MediaEditor({
     }
     const parsed = JSON.parse(res.stdout) as {
       format?: { duration?: string };
-      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+      streams?: Array<{ codec_type?: string; width?: number; height?: number; r_frame_rate?: string; avg_frame_rate?: string }>;
     };
     const videoStream = parsed.streams?.find((s) => s.codec_type === "video");
+    const parseRate = (r?: string): number | undefined => {
+      if (!r) return undefined;
+      const [n, d] = r.split("/").map(Number);
+      if (!Number.isFinite(n) || !Number.isFinite(d) || d === 0) return undefined;
+      const v = n / d;
+      return v > 0 && v <= 1000 ? v : undefined;
+    };
     return {
       durationSecs: Number(parsed.format?.duration ?? 0),
       width: videoStream?.width,
       height: videoStream?.height,
+      fps: parseRate(videoStream?.avg_frame_rate) ?? parseRate(videoStream?.r_frame_rate),
       hasAudio: (parsed.streams ?? []).some((s) => s.codec_type === "audio"),
     };
   }, []);
@@ -784,6 +895,7 @@ export default function MediaEditor({
           durationSecs: meta.durationSecs,
           width: meta.width,
           height: meta.height,
+          fps: meta.fps,
           trimStartSecs: 0,
           trimEndSecs: meta.durationSecs,
           currentSecs: 0,
@@ -812,6 +924,8 @@ export default function MediaEditor({
           audioVolumeDb: 0,
           loopCount: 1,
           boomerang: false,
+          overlays: [],
+          effects: [],
         };
         setDoc(next);
         setPathDraft(path);
@@ -889,6 +1003,162 @@ export default function MediaEditor({
     [],
   );
 
+  /**
+   * Base video filter chain shared by both export engines: color adjustments,
+   * flips, rotation, burned caption, crop, denoise/stabilize/deinterlace.
+   * The Rust compositor path applies this in its decode stage; the ffmpeg
+   * fallback path applies it inline. (Sepia has no widely-available ffmpeg
+   * filter — preview-only in the ffmpeg path, baked by the Rust renderer.)
+   */
+  const baseVideoFilters = useCallback((cur: MediaEditorVideoState): string[] => {
+    const va = cur.adjustments ?? DEFAULT_ADJUSTMENTS;
+    const parts: string[] = [];
+    if (va.brightness !== 100 || va.contrast !== 100 || va.saturation !== 100) {
+      parts.push(
+        `eq=brightness=${(((va.brightness ?? 100) - 100) / 100).toFixed(3)}:contrast=${((va.contrast ?? 100) / 100).toFixed(3)}:saturation=${((va.saturation ?? 100) / 100).toFixed(3)}`,
+      );
+    }
+    if (va.hue) parts.push(`hue=${va.hue}`);
+    if (va.grayscale && va.grayscale > 0) {
+      parts.push(`hue=s=${(1 - clamp01(va.grayscale / 100)).toFixed(3)}`);
+    }
+    if ((va.invert ?? 0) >= 50) parts.push("negate");
+    if (va.blur && va.blur > 0) parts.push(`boxblur=lr=${Math.max(1, Math.round(va.blur))}:lp=1`);
+    if (cur.flipH) parts.push("hflip");
+    if (cur.flipV) parts.push("vflip");
+    const turns = Math.round((((cur.rotation ?? 0) % 360) + 360) % 360 / 90) % 4;
+    for (let i = 0; i < turns; i++) parts.push("transpose=1");
+    if (cur.captionEnabled && cur.captionText.trim()) {
+      const esc = cur.captionText
+        .trim()
+        .replace(/\\/g, "\\\\")
+        .replace(/:/g, "\\:")
+        .replace(/'/g, "’")
+        .replace(/%/g, "\\%");
+      const fontPx = Math.max(14, Math.round((cur.height ?? 720) * 0.045));
+      parts.push(`drawtext=text='${esc}':x=(w-text_w)/2:y=h-text_h-24:fontsize=${fontPx}`);
+    }
+    if (cur.crop) {
+      const c = cur.crop;
+      parts.push(
+        `crop=iw*${c.width.toFixed(4)}:ih*${c.height.toFixed(4)}:iw*${c.x.toFixed(4)}:ih*${c.y.toFixed(4)}`,
+      );
+    }
+    if (cur.denoise) parts.push("hqdn3d");
+    if (cur.stabilize) parts.push("deshake");
+    if (cur.deinterlace) parts.push("yadif");
+    return parts;
+  }, []);
+
+  /** Second boomerang pass over a freshly exported clip (shared by both engines). */
+  const runBoomerangPass = useCallback(async (cur: MediaEditorVideoState, out: string): Promise<string> => {
+    const boomOut = cur.path.replace(/\.[^.]+$/, ".boomerang.mp4");
+    const hasAudio = cur.hasAudio && !cur.muteAudio;
+    const graph = hasAudio
+      ? `[0:v]split[v][vr];[vr]reverse[rv];[v][rv]concat=n=2:v=1:a=0[vout];[0:a]asplit[a][ar];[ar]areverse[ra];[a][ra]concat=n=2:v=0:a=1[aout]`
+      : `[0:v]split[v][vr];[vr]reverse[rv];[v][rv]concat=n=2:v=1:a=0[vout]`;
+    const res2 = await runShell(
+      `ffmpeg -y -v error -i ${shQuote(out)} -filter_complex ${shQuote(graph)} -map "[vout]" ${hasAudio ? '-map "[aout]" -c:a aac ' : ""}-c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} -movflags +faststart ${shQuote(boomOut)}`,
+      900,
+    );
+    if (res2.exitCode !== 0) {
+      throw new Error(`ffmpeg boomerang pass failed: ${(res2.stderr || res2.stdout).slice(0, 800)}`);
+    }
+    return boomOut;
+  }, []);
+
+  /**
+   * Native Rust compositor export: ffmpeg decode (base filters) → raw RGBA
+   * pipe → struct-media-render (effects + timed overlays/animations) →
+   * ffmpeg encode (speed/fades/reverse). Returns null when the binary is
+   * unavailable or anything fails, so the caller falls back to the pure
+   * ffmpeg filter path below.
+   */
+  const exportVideoViaRust = useCallback(
+    async (cur: MediaEditorVideoState, out: string): Promise<string | null> => {
+      const effects = sanitizeEffects(cur.effects);
+      const overlays = (cur.overlays ?? [])
+        .map((o) => sanitizeOverlay(o, Math.max(0.5, cur.trimEndSecs - cur.trimStartSecs)))
+        .filter((o): o is VideoOverlay => o !== null);
+      if (overlays.length === 0 && effects.length === 0) return null;
+      if (isWindowsShell) return null; // PowerShell pipelines can't pipefail; v1 is POSIX-only.
+      const exe = await invoke<string | null>("media_render_path", {}).catch(() => null);
+      if (!exe) return null;
+      const start = cur.trimStartSecs;
+      const dur = Math.max(0.1, cur.trimEndSecs - start);
+      const speed = cur.exportSpeed ?? 1;
+      const sourceFps = cur.fps && cur.fps > 0 ? cur.fps : 30;
+      const turns = Math.round((((cur.rotation ?? 0) % 360) + 360) % 360 / 90) % 4;
+      // Effective output frame size after crop/rotation/exportHeight (even dims).
+      let effW = cur.width ?? 1280;
+      let effH = cur.height ?? 720;
+      if (cur.crop) { effW *= cur.crop.width; effH *= cur.crop.height; }
+      if (turns % 2 === 1) { const t = effW; effW = effH; effH = t; }
+      if (cur.exportHeight) { effW = (effW * cur.exportHeight) / Math.max(1, effH); effH = cur.exportHeight; }
+      effW = Math.max(2, Math.round(effW / 2) * 2);
+      effH = Math.max(2, Math.round(effH / 2) * 2);
+      const dirOf = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
+      const absOvPath = (p: string) => (/^(?:[a-zA-Z]:)?[\\/]/.test(p) ? p : `${dirOf(cur.path)}${p}`);
+      const planOverlays = overlays.map((o) => (o.kind === "image" ? { ...o, path: absOvPath(o.path) } : o));
+      const plan = { width: effW, height: effH, fps: sourceFps, effects, overlays: planOverlays };
+      const planPath = `${out}.render-plan.json`;
+      const audioTmp = `${out}.audio.m4a`;
+      const cleanup = () => {
+        void invoke("fs_delete_file", { path: planPath }).catch(() => undefined);
+        void invoke("fs_delete_file", { path: audioTmp }).catch(() => undefined);
+      };
+      try {
+        const planB64 = btoa(unescape(encodeURIComponent(JSON.stringify(plan))));
+        await invoke("fs_write_file_base64", { path: planPath, dataUrl: `data:application/json;base64,${planB64}` });
+      } catch {
+        return null;
+      }
+      // Audio rides a side file: the pipe stages carry video only.
+      const useAudio = Boolean(cur.hasAudio) && !cur.muteAudio;
+      const afParts: string[] = [];
+      if (speed !== 1 && cur.hasAudio) afParts.push(`atempo=${speed}`);
+      if (cur.fadeInSecs > 0 && cur.hasAudio) afParts.push(`afade=t=in:st=0:d=${cur.fadeInSecs}`);
+      if (cur.fadeOutSecs > 0 && cur.hasAudio) {
+        afParts.push(`afade=t=out:st=${Math.max(0, dur / speed - cur.fadeOutSecs).toFixed(2)}:d=${cur.fadeOutSecs}`);
+      }
+      if (cur.reverse && cur.hasAudio) afParts.push("areverse");
+      if (cur.audioVolumeDb) afParts.push(`volume=${cur.audioVolumeDb}dB`);
+      if (cur.normalizeAudio) afParts.push("loudnorm");
+      if (useAudio) {
+        const af = afParts.length ? `-filter:a ${shQuote(afParts.join(","))} ` : "";
+        const ares = await runShell(
+          `ffmpeg -y -v error ${cur.loopCount > 1 ? `-stream_loop ${cur.loopCount - 1} ` : ""}-ss ${start} -i ${shQuote(cur.path)} -t ${dur} -vn ${af}-c:a aac ${shQuote(audioTmp)}`,
+          600,
+        );
+        if (ares.exitCode !== 0) { cleanup(); return null; }
+      }
+      const baseParts = baseVideoFilters(cur);
+      if (cur.exportHeight) baseParts.push(`scale=-2:${cur.exportHeight}`);
+      const decodeVf = [...baseParts, `scale=${effW}:${effH}:flags=lanczos`, "format=rgba"].join(",");
+      const postParts: string[] = [];
+      if (speed !== 1) postParts.push(`setpts=PTS/${speed}`);
+      if (cur.fadeInSecs > 0) postParts.push(`fade=t=in:st=0:d=${cur.fadeInSecs}`);
+      if (cur.fadeOutSecs > 0) {
+        postParts.push(`fade=t=out:st=${Math.max(0, dur / speed - cur.fadeOutSecs).toFixed(2)}:d=${cur.fadeOutSecs}`);
+      }
+      if (cur.reverse) postParts.push("reverse");
+      const postVf = postParts.length ? ` -vf ${shQuote(postParts.join(","))}` : "";
+      const cmd =
+        `set -o pipefail; ffmpeg -y -v error ${cur.loopCount > 1 ? `-stream_loop ${cur.loopCount - 1} ` : ""}-ss ${start} -i ${shQuote(cur.path)} -t ${dur} -vf ${shQuote(decodeVf)} -f rawvideo -pix_fmt rgba -` +
+        ` | ${shQuote(exe)} --plan ${shQuote(planPath)}` +
+        ` | ffmpeg -y -v error -f rawvideo -pix_fmt rgba -s ${effW}x${effH} -r ${sourceFps} -i -${useAudio ? ` -i ${shQuote(audioTmp)} -map 0:v -map 1:a` : ""}${postVf} -c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} ${useAudio ? "-c:a aac " : "-an "}-movflags +faststart ${shQuote(out)}`;
+      const res = await runShell(cmd, 1800);
+      if (res.exitCode !== 0) {
+        console.warn("[media-render] Rust compositor pipeline failed, falling back to ffmpeg filters:", (res.stderr || res.stdout).slice(0, 400));
+        cleanup();
+        return null;
+      }
+      cleanup();
+      return out;
+    },
+    [baseVideoFilters],
+  );
+
   const exportVideoTrim = useCallback(
     async (docToSave?: MediaEditorVideoState): Promise<string> => {
       const cur = docToSave ?? (docRef.current?.kind === "video" ? docRef.current : null);
@@ -896,55 +1166,94 @@ export default function MediaEditor({
       const out = cur.path.replace(/\.[^.]+$/, ".trimmed.mp4");
       const start = cur.trimStartSecs;
       const dur = Math.max(0.1, cur.trimEndSecs - start);
-      // Bake the editor's adjustments into the export: color (eq/hue/
-      // desaturate/negate/boxblur), flips, rotation, caption, speed.
-      // (Sepia has no widely-available ffmpeg filter — preview-only.)
-      const va = cur.adjustments ?? DEFAULT_ADJUSTMENTS;
-      const vfParts: string[] = [];
-      if (va.brightness !== 100 || va.contrast !== 100 || va.saturation !== 100) {
-        vfParts.push(
-          `eq=brightness=${(((va.brightness ?? 100) - 100) / 100).toFixed(3)}:contrast=${((va.contrast ?? 100) / 100).toFixed(3)}:saturation=${((va.saturation ?? 100) / 100).toFixed(3)}`,
-        );
+      // Preferred engine: the native Rust compositor (effects + timed overlays
+      // rendered by struct-media-render). Falls back to ffmpeg filters below.
+      const rustOut = await exportVideoViaRust(cur, out).catch(() => null);
+      if (rustOut) {
+        return cur.boomerang ? runBoomerangPass(cur, rustOut) : rustOut;
       }
-      if (va.hue) vfParts.push(`hue=${va.hue}`);
-      if (va.grayscale && va.grayscale > 0) {
-        vfParts.push(`hue=s=${(1 - clamp01(va.grayscale / 100)).toFixed(3)}`);
-      }
-      if ((va.invert ?? 0) >= 50) vfParts.push("negate");
-      if (va.blur && va.blur > 0) vfParts.push(`boxblur=lr=${Math.max(1, Math.round(va.blur))}:lp=1`);
-      if (cur.flipH) vfParts.push("hflip");
-      if (cur.flipV) vfParts.push("vflip");
       const turns = Math.round((((cur.rotation ?? 0) % 360) + 360) % 360 / 90) % 4;
-      for (let i = 0; i < turns; i++) vfParts.push("transpose=1");
-      if (cur.captionEnabled && cur.captionText.trim()) {
-        const esc = cur.captionText
-          .trim()
-          .replace(/\\/g, "\\\\")
-          .replace(/:/g, "\\:")
-          .replace(/'/g, "’")
-          .replace(/%/g, "\\%");
-        const fontPx = Math.max(14, Math.round((cur.height ?? 720) * 0.045));
-        vfParts.push(`drawtext=text='${esc}':x=(w-text_w)/2:y=h-text_h-24:fontsize=${fontPx}`);
+      const vfParts: string[] = baseVideoFilters(cur);
+      // Whole-clip effect presets (baked in before overlays so overlays stay crisp).
+      const EFFECT_FILTERS: Record<VideoEffectId, string[]> = {
+        vignette: ["vignette=angle=PI/5"],
+        grain: ["noise=alls=16:allf=t"],
+        glitch: ["rgbashift=rh=7:bh=-7:rv=2:bv=-2"],
+        pixelate: ["scale=trunc(iw/6):trunc(ih/6):flags=neighbor,scale=iw*6:ih*6:flags=neighbor"],
+        warm: ["colorbalance=rs=0.14:gs=0.04:bs=-0.10:rm=0.08:gm=0.02:bm=-0.05"],
+        cool: ["colorbalance=rs=-0.10:gs=-0.02:bs=0.14:rm=-0.05:bm=0.08"],
+        vintage: [
+          "colorchannelmixer=.393:.769:.189:0:.349:.686:.172:0:.272:.534:.131",
+          "vignette=angle=PI/4",
+          "noise=alls=10:allf=t",
+        ],
+        sharpen: ["unsharp=5:5:0.9"],
+        letterbox: ["pad=iw:'max(ih,iw/2.35)':0:'(out_h-in_h)/2':black"],
+      };
+      for (const id of sanitizeEffects(cur.effects)) vfParts.push(...EFFECT_FILTERS[id]);
+      // Timed overlays. Times are relative to the trimmed clip start; drawtext/
+      // drawbox expressions evaluate per frame against that timeline (the
+      // speed `setpts` below is applied after compositing, in postParts).
+      const overlays = (cur.overlays ?? [])
+        .map((o) => sanitizeOverlay(o, dur))
+        .filter((o): o is VideoOverlay => o !== null);
+      const imageOverlays = overlays.filter((o) => o.kind === "image");
+      for (const ov of overlays) {
+        if (ov.kind === "image") continue;
+        const s = ov.startSecs;
+        const e = ov.endSecs;
+        const enable = `:enable='between(t,${s},${e})'`;
+        const pIn = animProgress(ov.animIn, "t", s, e, "in");
+        const pOut = animProgress(ov.animOut, "t", s, e, "out");
+        const slideX = `${ov.animIn === "slide_left" ? `-(1-(${pIn}))*iw*0.25` : ""}${ov.animOut === "slide_left" ? `-(1-(${pOut}))*iw*0.25` : ""}`;
+        const slideY = `${ov.animIn === "slide_up" ? `(1-(${pIn}))*ih*0.12` : ""}${ov.animOut === "slide_up" ? `-(1-(${pOut}))*ih*0.12` : ""}${ov.animIn === "bounce" ? `-abs(sin((t-${s})*7))*14/(1+max(t-${s},0)*1.5)` : ""}`;
+        if (ov.kind === "text" || ov.kind === "sticker") {
+          const baseFont = Math.max(10, Math.round((cur.width ?? 1280) * ov.size));
+          let fontPart = `:fontsize=${baseFont}`;
+          if (ov.animIn === "pop" || ov.animOut === "pop") {
+            const fIn = ov.animIn === "pop" ? `(0.4+0.6*(${pIn}))` : "1";
+            const fOut = ov.animOut === "pop" ? `(0.4+0.6*(${pOut}))` : "1";
+            fontPart = `:fontsize='(${baseFont})*${fIn}*${fOut}'`;
+          }
+          const alphaFactors: string[] = [];
+          if (ov.animIn === "fade") alphaFactors.push(`(${pIn})`);
+          if (ov.animOut === "fade") alphaFactors.push(`(${pOut})`);
+          const xExpr = `iw*${ov.x}-text_w/2${slideX ? `+${slideX}` : ""}`;
+          const yExpr = `ih*${ov.y}-text_h/2${slideY ? `+${slideY}` : ""}`;
+          const box =
+            ov.kind === "text" && ov.bgColor
+              ? `:box=1:boxcolor=${ffmpegColor(ov.bgColor, ov.bgOpacity ?? 0.55)}:boxborderw=${Math.max(4, Math.round(baseFont * 0.35))}`
+              : "";
+          vfParts.push(
+            `drawtext=text='${escDrawText(ov.kind === "text" ? ov.text : ov.emoji)}':fontcolor=${ffmpegColor(ov.kind === "text" ? ov.color : "#ffffff")}${fontPart}:x='${xExpr}':y='${yExpr}'${alphaFactors.length ? `:alpha='${alphaFactors.join("*")}'` : ""}${box}${enable}`,
+          );
+        } else {
+          // shape (rect / line-as-thin-rect)
+          const popIn = ov.animIn === "pop" ? `(0.3+0.7*(${pIn}))` : "1";
+          const popOut = ov.animOut === "pop" ? `(0.3+0.7*(${pOut}))` : "1";
+          const f = `(${popIn})*(${popOut})`;
+          const isLine = ov.shape === "line";
+          const wReal = isLine ? ov.width : ov.width;
+          const hReal = isLine ? ov.thickness : ov.height;
+          const xExpr = `iw*${ov.x}+iw*${wReal}*(1-(${f}))/2${slideX ? `+${slideX}` : ""}`;
+          const yExpr = `ih*${ov.y}+ih*${hReal}*(1-(${f}))/2${slideY ? `+${slideY}` : ""}`;
+          const thick = ov.filled || isLine ? "fill" : `${Math.max(1, Math.round(ov.thickness * (cur.width ?? 1280)))}`;
+          vfParts.push(
+            `drawbox=x='${xExpr}':y='${yExpr}':w='iw*${wReal}*(${f})':h='${isLine ? `iw*${ov.thickness}` : `ih*${ov.height}*(${f})`}':color=${ffmpegColor(ov.color, ov.opacity)}:t=${thick}${enable}`,
+          );
+        }
       }
-      if (cur.crop) {
-        const c = cur.crop;
-        vfParts.push(
-          `crop=iw*${c.width.toFixed(4)}:ih*${c.height.toFixed(4)}:iw*${c.x.toFixed(4)}:ih*${c.y.toFixed(4)}`,
-        );
-      }
-      if (cur.denoise) vfParts.push("hqdn3d");
-      if (cur.stabilize) vfParts.push("deshake");
-      if (cur.deinterlace) vfParts.push("yadif");
       if (cur.exportHeight) vfParts.push(`scale=-2:${cur.exportHeight}`);
       const speed = cur.exportSpeed ?? 1;
-      if (speed !== 1) vfParts.push(`setpts=PTS/${speed}`);
-      if (cur.fadeInSecs > 0) vfParts.push(`fade=t=in:st=0:d=${cur.fadeInSecs}`);
+      // Speed/fades/reverse apply AFTER overlay compositing.
+      const postParts: string[] = [];
+      if (speed !== 1) postParts.push(`setpts=PTS/${speed}`);
+      if (cur.fadeInSecs > 0) postParts.push(`fade=t=in:st=0:d=${cur.fadeInSecs}`);
       const effDur = dur / speed;
       if (cur.fadeOutSecs > 0) {
-        vfParts.push(`fade=t=out:st=${Math.max(0, effDur - cur.fadeOutSecs).toFixed(2)}:d=${cur.fadeOutSecs}`);
+        postParts.push(`fade=t=out:st=${Math.max(0, effDur - cur.fadeOutSecs).toFixed(2)}:d=${cur.fadeOutSecs}`);
       }
-      if (cur.reverse) vfParts.push("reverse");
-      const vf = vfParts.length ? `-vf ${shQuote(vfParts.join(","))} ` : "";
+      if (cur.reverse) postParts.push("reverse");
       const afParts: string[] = [];
       if (speed !== 1 && cur.hasAudio) afParts.push(`atempo=${speed}`);
       if (cur.fadeInSecs > 0 && cur.hasAudio) afParts.push(`afade=t=in:st=0:d=${cur.fadeInSecs}`);
@@ -956,33 +1265,78 @@ export default function MediaEditor({
       if (cur.normalizeAudio) afParts.push("loudnorm");
       const audioFilter = afParts.length ? `-filter:a ${shQuote(afParts.join(","))} ` : "";
       const audioOut = cur.muteAudio ? "-an " : "-c:a aac ";
-      const res = await runShell(
-        `ffmpeg -y -v error ${cur.loopCount > 1 ? `-stream_loop ${cur.loopCount - 1} ` : ""}-ss ${start} -i ${shQuote(cur.path)} -t ${dur} ${vf}${audioFilter}-c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} ${audioOut}-movflags +faststart ${shQuote(out)}`,
-        900,
-      );
+      let cmd: string;
+      if (imageOverlays.length > 0) {
+        // Image/PiP overlays need extra inputs + filter_complex composite.
+        // Effective main-frame width (after crop/rotation/rescale) sizes them.
+        let effW = cur.width ?? 1280;
+        let effH = cur.height ?? 720;
+        if (cur.crop) { effW *= cur.crop.width; effH *= cur.crop.height; }
+        if (turns % 2 === 1) { const t2 = effW; effW = effH; effH = t2; }
+        if (cur.exportHeight) { effW = (effW * cur.exportHeight) / Math.max(1, effH); }
+        const dirOf = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
+        const resolveOvPath = (p: string) =>
+          /^(?:[a-zA-Z]:)?[\\/]/.test(p) ? p : `${dirOf(cur.path)}${p}`;
+        const graphParts: string[] = [`[0:v]${vfParts.length ? vfParts.join(",") : "null"}[vmain]`];
+        imageOverlays.forEach((ov, i) => {
+          if (ov.kind !== "image") return;
+          const wPx = Math.max(2, Math.round(effW * ov.width / 2) * 2);
+          const fades =
+            `${ov.animIn === "fade" ? `,fade=in:st=${ov.startSecs}:d=0.5:alpha=1` : ""}` +
+            `${ov.animOut === "fade" ? `,fade=out:st=${Math.max(ov.startSecs, ov.endSecs - 0.5)}:d=0.5:alpha=1` : ""}`;
+          graphParts.push(
+            `[${i + 1}:v]scale=${wPx}:-2,format=rgba${ov.opacity < 1 ? `,colorchannelmixer=aa=${ov.opacity}` : ""}${fades}[ov${i}]`,
+          );
+        });
+        let curLabel = "vmain";
+        imageOverlays.forEach((ov, i) => {
+          if (ov.kind !== "image") return;
+          const pIn = animProgress(ov.animIn, "t", ov.startSecs, ov.endSecs, "in");
+          const pOut = animProgress(ov.animOut, "t", ov.startSecs, ov.endSecs, "out");
+          const sx = `${ov.animIn === "slide_left" ? `-(1-(${pIn}))*W*0.25` : ""}${ov.animOut === "slide_left" ? `-(1-(${pOut}))*W*0.25` : ""}`;
+          const sy = `${ov.animIn === "slide_up" ? `(1-(${pIn}))*H*0.12` : ""}${ov.animOut === "slide_up" ? `-(1-(${pOut}))*H*0.12` : ""}${ov.animIn === "bounce" ? `-abs(sin((t-${ov.startSecs})*7))*10/(1+max(t-${ov.startSecs},0)*1.5)` : ""}`;
+          const last = i === imageOverlays.length - 1;
+          const outLabel = last ? "vcomp" : `vc${i}`;
+          graphParts.push(
+            `[${curLabel}][ov${i}]overlay=x='W*${ov.x}${sx ? `+${sx}` : ""}':y='H*${ov.y}${sy ? `+${sy}` : ""}':enable='between(t,${ov.startSecs},${ov.endSecs})'[${outLabel}]`,
+          );
+          curLabel = outLabel;
+        });
+        let vLabel = curLabel;
+        if (postParts.length) {
+          graphParts.push(`[${curLabel}]${postParts.join(",")}[vout]`);
+          vLabel = "vout";
+        }
+        const useAudio = cur.hasAudio && !cur.muteAudio;
+        let audioMap = "";
+        if (useAudio) {
+          if (afParts.length) {
+            graphParts.push(`[0:a]${afParts.join(",")}[aout]`);
+            audioMap = `-map "[aout]" `;
+          } else {
+            audioMap = `-map 0:a `;
+          }
+        }
+        const imgInputs = imageOverlays
+          .map((ov) => (ov.kind === "image" ? ` -loop 1 -t ${dur.toFixed(3)} -i ${shQuote(resolveOvPath(ov.path))}` : ""))
+          .join("");
+        cmd =
+          `ffmpeg -y -v error ${cur.loopCount > 1 ? `-stream_loop ${cur.loopCount - 1} ` : ""}-ss ${start} -i ${shQuote(cur.path)}${imgInputs} -filter_complex ${shQuote(graphParts.join(";"))} -map "[${vLabel}]" ${audioMap}-c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} ${audioOut}-movflags +faststart ${shQuote(out)}`;
+      } else {
+        const allVf = [...vfParts, ...postParts];
+        const vf = allVf.length ? `-vf ${shQuote(allVf.join(","))} ` : "";
+        cmd = `ffmpeg -y -v error ${cur.loopCount > 1 ? `-stream_loop ${cur.loopCount - 1} ` : ""}-ss ${start} -i ${shQuote(cur.path)} -t ${dur} ${vf}${audioFilter}-c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} ${audioOut}-movflags +faststart ${shQuote(out)}`;
+      }
+      const res = await runShell(cmd, 900);
       if (res.exitCode !== 0) {
         throw new Error(`ffmpeg trim failed: ${(res.stderr || res.stdout).slice(0, 800)}`);
       }
       if (cur.boomerang) {
-        // Two-pass: append the reversed version of the freshly exported clip
-        // (audio included when the clip has it) into a new file.
-        const boomOut = cur.path.replace(/\.[^.]+$/, ".boomerang.mp4");
-        const hasAudio = cur.hasAudio && !cur.muteAudio;
-        const graph = hasAudio
-          ? `[0:v]split[v][vr];[vr]reverse[rv];[v][rv]concat=n=2:v=1:a=0[vout];[0:a]asplit[a][ar];[ar]areverse[ra];[a][ra]concat=n=2:v=0:a=1[aout]`
-          : `[0:v]split[v][vr];[vr]reverse[rv];[v][rv]concat=n=2:v=1:a=0[vout]`;
-        const res2 = await runShell(
-          `ffmpeg -y -v error -i ${shQuote(out)} -filter_complex ${shQuote(graph)} -map "[vout]" ${hasAudio ? '-map "[aout]" -c:a aac ' : ""}-c:v libx264 -preset veryfast -crf ${cur.exportCrf ?? 20} -movflags +faststart ${shQuote(boomOut)}`,
-          900,
-        );
-        if (res2.exitCode !== 0) {
-          throw new Error(`ffmpeg boomerang pass failed: ${(res2.stderr || res2.stdout).slice(0, 800)}`);
-        }
-        return boomOut;
+        return runBoomerangPass(cur, out);
       }
       return out;
     },
-    [],
+    [baseVideoFilters, exportVideoViaRust, runBoomerangPass],
   );
 
   /** Export the trimmed range as an animated GIF. */
@@ -1159,6 +1513,8 @@ export default function MediaEditor({
                 audioVolumeDb: 0,
                 loopCount: 1,
                 boomerang: false,
+                overlays: [],
+                effects: [],
               };
       } else if (cur.kind === "image") {
         const a: ImageAdjustments = { ...cur.adjustments };
@@ -1292,6 +1648,26 @@ export default function MediaEditor({
           typeof ops.trimStartSecs === "number" ? clamp(ops.trimStartSecs, 0, cur.durationSecs) : cur.trimStartSecs;
         const trimEnd =
           typeof ops.trimEndSecs === "number" ? clamp(ops.trimEndSecs, 0, cur.durationSecs) : cur.trimEndSecs;
+        const clipDur = Math.max(0.5, trimEnd - trimStart);
+        let overlays: VideoOverlay[] = (cur.overlays ?? [])
+          .map((o) => sanitizeOverlay(o, clipDur))
+          .filter((o): o is VideoOverlay => o !== null);
+        if (ops.clearOverlays) overlays = [];
+        if (ops.updateOverlay && typeof ops.updateOverlay.index === "number") {
+          const idx = ops.updateOverlay.index;
+          const existing = overlays[idx];
+          if (existing) {
+            const merged = sanitizeOverlay({ ...existing, ...ops.updateOverlay.patch } as VideoOverlay, clipDur);
+            if (merged) overlays[idx] = merged;
+          }
+        }
+        if (typeof ops.deleteOverlayIndex === "number") {
+          overlays = overlays.filter((_, i) => i !== ops.deleteOverlayIndex);
+        }
+        if (ops.addOverlay) {
+          const added = sanitizeOverlay(ops.addOverlay, clipDur);
+          if (added) overlays.push(added);
+        }
         next = {
           ...cur,
           adjustments: va,
@@ -1348,6 +1724,8 @@ export default function MediaEditor({
             typeof ops.loopCount === "number" ? clamp(Math.round(ops.loopCount), 1, 5) : cur.loopCount,
           boomerang: typeof ops.boomerang === "boolean" ? ops.boomerang : cur.boomerang,
           muteAudio: typeof ops.muteAudio === "boolean" ? ops.muteAudio : cur.muteAudio,
+          overlays,
+          effects: ops.effects !== undefined ? sanitizeEffects(ops.effects) : (cur.effects ?? []),
         };
       }
       setDoc(next);
@@ -1911,7 +2289,50 @@ export default function MediaEditor({
     { label: "AI edit…", action: () => setEditorTab("ai") },
   ];
   const vidAdj = vid?.adjustments ?? DEFAULT_ADJUSTMENTS;
-  const videoCssFilter = `brightness(${vidAdj.brightness}%) contrast(${vidAdj.contrast}%) saturate(${vidAdj.saturation}%) hue-rotate(${vidAdj.hue}deg) sepia(${vidAdj.sepia}%) grayscale(${vidAdj.grayscale}%) invert(${vidAdj.invert}%) blur(${vidAdj.blur}px)`;
+  // Effect presets preview approximately in CSS (warm/cool/vintage); the rest
+  // (grain/glitch/pixelate/sharpen/letterbox) bake on export — letterbox and
+  // vignette also get preview layers on the stage below.
+  const effectCss = [
+    vid?.effects?.includes("warm") ? "sepia(28%) saturate(135%) hue-rotate(-8deg)" : "",
+    vid?.effects?.includes("cool") ? "hue-rotate(14deg) saturate(88%) brightness(105%)" : "",
+    vid?.effects?.includes("vintage") ? "sepia(55%) contrast(92%) saturate(80%)" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const videoCssFilter = `brightness(${vidAdj.brightness}%) contrast(${vidAdj.contrast}%) saturate(${vidAdj.saturation}%) hue-rotate(${vidAdj.hue}deg) sepia(${vidAdj.sepia}%) grayscale(${vidAdj.grayscale}%) invert(${vidAdj.invert}%) blur(${vidAdj.blur}px) ${effectCss}`.trim();
+  /** Clip-relative playhead for overlay preview windows. */
+  const clipRelSecs = vid ? clamp(vid.currentSecs - vid.trimStartSecs, -1, vid.durationSecs) : -1;
+  const overlayPreviewStyle = (ov: VideoOverlay): CSSProperties | null => {
+    if (!vid || clipRelSecs < ov.startSecs || clipRelSecs > ov.endSecs) return null;
+    const t = clipRelSecs - ov.startSecs;
+    const remaining = ov.endSecs - clipRelSecs;
+    let opacity = 1;
+    if (ov.animIn === "fade") opacity = Math.min(opacity, clamp(t / 0.5, 0, 1));
+    if (ov.animOut === "fade") opacity = Math.min(opacity, clamp(remaining / 0.5, 0, 1));
+    let transform = "";
+    const pin = clamp(t / 0.5, 0, 1);
+    const pout = clamp(remaining / 0.5, 0, 1);
+    if (ov.animIn === "slide_up" || ov.animOut === "slide_up") {
+      const dy = (ov.animIn === "slide_up" ? (1 - pin) * 12 : 0) - (ov.animOut === "slide_up" ? (1 - pout) * 12 : 0);
+      transform += ` translateY(${dy}%)`;
+    }
+    if (ov.animIn === "slide_left" || ov.animOut === "slide_left") {
+      const dx = -(ov.animIn === "slide_left" ? (1 - pin) * 25 : 0) - (ov.animOut === "slide_left" ? (1 - pout) * 25 : 0);
+      transform += ` translateX(${dx}%)`;
+    }
+    let scale = 1;
+    if (ov.animIn === "pop") scale *= 0.4 + 0.6 * pin;
+    if (ov.animOut === "pop") scale *= 0.4 + 0.6 * pout;
+    if (scale !== 1) transform += ` scale(${scale.toFixed(3)})`;
+    if (ov.animIn === "bounce") transform += ` translateY(${(-Math.abs(Math.sin(t * 7)) * 10 / (1 + t * 1.5)).toFixed(2)}%)`;
+    const centered = ov.kind === "text" || ov.kind === "sticker";
+    return {
+      left: `${ov.x * 100}%`,
+      top: `${ov.y * 100}%`,
+      opacity,
+      transform: `${centered ? "translate(-50%,-50%)" : ""}${transform}`.trim() || undefined,
+    };
+  };
 
   // In-editor navbar tabs ARE the editor's hierarchy: they select the tool
   // mode and filter the sidebar to that tab's controls (see the `contents`/
@@ -1931,6 +2352,7 @@ export default function MediaEditor({
           { id: "trim", label: "Trim" },
           { id: "color", label: "Color" },
           { id: "effects", label: "Effects" },
+          { id: "overlays", label: "Overlays" },
           { id: "export", label: "Export" },
         ]
       : [];
@@ -2144,32 +2566,74 @@ export default function MediaEditor({
                 onDoubleClick={resetOffset}
                 title="Drag to move the video in the stage (double-click re-centers)"
               >
-              {videoSrc ? (
-                <video
-                  ref={videoRef}
-                  src={videoSrc}
-                  poster={frameUrl ?? undefined}
-                  muted={muted}
-                  playsInline
-                  preload="metadata"
-                  onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.playbackRate = rate;
-                  }}
-                  onTimeUpdate={(e) => {
-                    const t = e.currentTarget.currentTime;
-                    const cur = docRef.current;
-                    if (cur?.kind === "video" && Math.abs(t - cur.currentSecs) > 0.08) {
-                      setDoc({ ...cur, currentSecs: t });
+              {videoSrc || frameUrl ? (
+                <div className="relative h-full max-w-full [container-type:inline-size]">
+                  {videoSrc ? (
+                    <video
+                      ref={videoRef}
+                      src={videoSrc}
+                      poster={frameUrl ?? undefined}
+                      muted={muted}
+                      playsInline
+                      preload="metadata"
+                      onPlay={() => setPlaying(true)}
+                      onPause={() => setPlaying(false)}
+                      onLoadedMetadata={(e) => {
+                        e.currentTarget.playbackRate = rate;
+                      }}
+                      onTimeUpdate={(e) => {
+                        const t = e.currentTarget.currentTime;
+                        const cur = docRef.current;
+                        if (cur?.kind === "video" && Math.abs(t - cur.currentSecs) > 0.08) {
+                          setDoc({ ...cur, currentSecs: t });
+                        }
+                      }}
+                      style={{ filter: videoCssFilter }}
+                      className="h-full w-auto max-w-full object-contain "
+                      aria-label="Video preview"
+                    />
+                  ) : (
+                    <img src={frameUrl ?? undefined} alt="Current video frame" style={{ filter: videoCssFilter }} className="h-full w-auto max-w-full object-contain" />
+                  )}
+                  {/* Timed overlay preview + effect preview layers (export bakes the real thing). */}
+                  {(vid.overlays ?? []).map((ov, i) => {
+                    const st = overlayPreviewStyle(ov);
+                    if (!st) return null;
+                    if (ov.kind === "text") {
+                      return (
+                        <div key={i} className="pointer-events-none absolute z-10 whitespace-nowrap font-semibold" style={{ ...st, color: ov.color, fontSize: `max(10px, ${(ov.size * 100).toFixed(1)}cqw)`, backgroundColor: ov.bgColor ? `${ov.bgColor}99` : undefined, padding: ov.bgColor ? "0.15em 0.4em" : undefined, borderRadius: ov.bgColor ? 4 : undefined }}>
+                          {ov.text}
+                        </div>
+                      );
                     }
-                  }}
-                  style={{ filter: videoCssFilter }}
-                  className="h-full w-auto max-w-full object-contain "
-                  aria-label="Video preview"
-                />
-              ) : frameUrl ? (
-                <img src={frameUrl} alt="Current video frame" style={{ filter: videoCssFilter }} className="h-full w-auto max-w-full object-contain" />
+                    if (ov.kind === "sticker") {
+                      return (
+                        <div key={i} className="pointer-events-none absolute z-10 leading-none" style={{ ...st, fontSize: `max(14px, ${(ov.size * 100).toFixed(1)}cqw)` }}>
+                          {ov.emoji}
+                        </div>
+                      );
+                    }
+                    if (ov.kind === "shape") {
+                      return (
+                        <div key={i} className="pointer-events-none absolute z-10" style={{ ...st, width: `${ov.width * 100}%`, height: `${(ov.shape === "line" ? ov.thickness * ((vid.width ?? 16) / (vid.height ?? 9)) : ov.height) * 100}%`, backgroundColor: ov.filled || ov.shape === "line" ? ov.color : "transparent", border: !ov.filled && ov.shape !== "line" ? `${Math.max(1, ov.thickness * 320)}px solid ${ov.color}` : undefined, opacity: st.opacity !== undefined ? Number(st.opacity) * ov.opacity : ov.opacity }} />
+                      );
+                    }
+                    return (
+                      <div key={i} className="pointer-events-none absolute z-10 flex items-center justify-center rounded bg-black/40 text-[10px] text-white/80" style={{ ...st, width: `${ov.width * 100}%`, opacity: (st.opacity !== undefined ? Number(st.opacity) : 1) * ov.opacity }} title={ov.path}>
+                        🖼 {ov.path.split(/[\\/]/).pop()}
+                      </div>
+                    );
+                  })}
+                  {vid.effects?.includes("vignette") && (
+                    <div className="pointer-events-none absolute inset-0 z-10" style={{ background: "radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.55) 100%)" }} />
+                  )}
+                  {vid.effects?.includes("letterbox") && vid.width && vid.height && (vid.width / vid.height) < 2.35 && (
+                    <>
+                      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-black" style={{ height: `${((1 - (vid.width / vid.height) / 2.35) * 50).toFixed(2)}%` }} />
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-black" style={{ height: `${((1 - (vid.width / vid.height) / 2.35) * 50).toFixed(2)}%` }} />
+                    </>
+                  )}
+                </div>
               ) : (
                 <div className="flex h-40 items-center justify-center rounded bg-(--fill-1) text-[11.5px] text-[var(--text-faint)]">
                   {busy ? "Extracting frame…" : "No frame yet"}
@@ -2973,6 +3437,30 @@ export default function MediaEditor({
                   </button>
                 ))}
               </div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">Effect presets</div>
+              <div className="flex flex-wrap gap-1">
+                {VIDEO_EFFECT_IDS.map((id) => {
+                  const active = (vid.effects ?? []).includes(id);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={active}
+                      aria-label={`Toggle ${EFFECT_LABELS[id]} effect`}
+                      onClick={() =>
+                        setDoc({
+                          ...vid,
+                          effects: active ? (vid.effects ?? []).filter((e) => e !== id) : [...(vid.effects ?? []), id],
+                        })
+                      }
+                      className={`rounded px-2 py-1 text-[11px] transition ${active ? "bg-(--fill-2) text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-(--fill-1)"}`}
+                    >
+                      {EFFECT_LABELS[id]}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-[10px] leading-4 text-[var(--text-faint)]">Presets bake into exports (native renderer when available, ffmpeg filters otherwise). Warm/cool/vintage/vignette/letterbox also preview live; grain/glitch/pixelate/sharpen are export-only.</div>
               <div className="block">
                 <span className="text-[11px] text-[var(--text-secondary)]">Loop count</span>
                 <SliderNumberFlow
@@ -3048,6 +3536,88 @@ export default function MediaEditor({
               >
                 Export storyboard
               </button>
+            </div>
+            </div>
+            <div className={groupClass("overlays")}>
+            <div id="ed-voverlays" className="flex flex-col gap-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">Timed overlays</div>
+              <div className="text-[10px] leading-4 text-[var(--text-faint)]">
+                Overlays appear at their start time (seconds from the trim start) and disappear at their end time. Enter animation applies when they appear. Everything bakes into the exported trim.
+              </div>
+              {(() => {
+                const relNow = clamp(vid.currentSecs - vid.trimStartSecs, 0, Math.max(0.5, vid.trimEndSecs - vid.trimStartSecs));
+                const win = { startSecs: relNow, endSecs: Math.min(vid.trimEndSecs - vid.trimStartSecs, relNow + 3) };
+                const addOv = (ov: VideoOverlay) => {
+                  const clean = sanitizeOverlay(ov, Math.max(0.5, vid.trimEndSecs - vid.trimStartSecs));
+                  if (clean) setDoc({ ...vid, overlays: [...(vid.overlays ?? []), clean] });
+                };
+                const patchOv = (idx: number, patch: Partial<VideoOverlay>) =>
+                  setDoc({ ...vid, overlays: (vid.overlays ?? []).map((o, i) => (i === idx ? ({ ...o, ...patch } as VideoOverlay) : o)) });
+                const inp = "w-full rounded bg-(--fill-1) px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-faint)]";
+                const btn = "rounded bg-(--fill-1) px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2)";
+                const presets: Array<[string, number, number]> = [
+                  ["Top-left", 0.08, 0.08], ["Top-center", 0.5, 0.08], ["Top-right", 0.92, 0.08],
+                  ["Middle-left", 0.08, 0.5], ["Center", 0.5, 0.5], ["Middle-right", 0.92, 0.5],
+                  ["Bottom-left", 0.08, 0.88], ["Bottom-center", 0.5, 0.88], ["Bottom-right", 0.92, 0.88],
+                ];
+                return (
+                  <>
+                    <label className="block">
+                      <span className="text-[11px] text-[var(--text-secondary)]">Enter animation for new overlays</span>
+                      <select value={ovAnim} onChange={(e) => setOvAnim(e.target.value as OverlayAnim)} aria-label="Overlay enter animation" className="ui-select mt-1 w-full text-[11.5px]">
+                        {OVERLAY_ANIMS.map((a) => <option key={a} value={a}>{a}</option>)}
+                      </select>
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input value={ovText} onChange={(e) => setOvText(e.target.value)} placeholder="Text overlay…" aria-label="Overlay text" className={inp} />
+                      <button type="button" className={btn} aria-label="Add text overlay" onClick={() => { if (ovText.trim()) { addOv({ kind: "text", text: ovText.trim(), x: 0.5, y: 0.85, size: 0.055, color: ovColor, ...win, animIn: ovAnim }); setOvText(""); } }}>+ Text</button>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input value={ovEmoji} onChange={(e) => setOvEmoji(e.target.value)} placeholder="Emoji…" aria-label="Sticker emoji" className={inp} />
+                      <button type="button" className={btn} aria-label="Add sticker overlay" onClick={() => { if (ovEmoji.trim()) addOv({ kind: "sticker", emoji: ovEmoji.trim(), x: 0.5, y: 0.5, size: 0.14, ...win, animIn: ovAnim === "fade" ? "bounce" : ovAnim }); }}>+ Sticker</button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input type="color" value={ovColor} onChange={(e) => setOvColor(e.target.value)} aria-label="Overlay color" className="h-7 w-9 shrink-0 cursor-pointer rounded bg-(--fill-1)" />
+                      <button type="button" className={btn} aria-label="Add rectangle shape overlay" onClick={() => addOv({ kind: "shape", shape: "rect", x: 0.35, y: 0.4, width: 0.3, height: 0.2, color: ovColor, filled: false, thickness: 0.008, opacity: 1, ...win, animIn: ovAnim })}>+ Box</button>
+                      <button type="button" className={btn} aria-label="Add line shape overlay" onClick={() => addOv({ kind: "shape", shape: "line", x: 0.2, y: 0.5, width: 0.6, height: 0.01, color: ovColor, filled: true, thickness: 0.008, opacity: 1, ...win, animIn: ovAnim })}>+ Line</button>
+                      <button type="button" className={btn} aria-label="Add filled shape overlay" onClick={() => addOv({ kind: "shape", shape: "rect", x: 0.4, y: 0.42, width: 0.2, height: 0.16, color: ovColor, filled: true, thickness: 0.008, opacity: 0.85, ...win, animIn: ovAnim })}>+ Fill</button>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input value={ovImagePath} onChange={(e) => setOvImagePath(e.target.value)} placeholder="Image path (PiP / watermark)…" aria-label="Image overlay path" className={inp} />
+                      <button type="button" className={btn} aria-label="Add image overlay" onClick={() => { if (ovImagePath.trim()) { addOv({ kind: "image", path: ovImagePath.trim(), x: 0.7, y: 0.05, width: 0.28, opacity: 1, ...win, animIn: ovAnim }); setOvImagePath(""); } }}>+ Image</button>
+                    </div>
+                    <div className="text-[10px] leading-4 text-[var(--text-faint)]">Image paths are absolute or relative to the video's folder. New overlays start at the playhead (relative to trim start) for 3s — edit times below.</div>
+                    {(vid.overlays ?? []).length === 0 ? (
+                      <div className="text-[10px] text-[var(--text-faint)]">No overlays yet.</div>
+                    ) : (
+                      (vid.overlays ?? []).map((ov, idx) => (
+                        <div key={idx} className="flex flex-col gap-1 rounded bg-(--fill-1) px-2 py-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="flex-1 truncate text-[11px] text-[var(--text-primary)]" title={ov.kind === "image" ? ov.path : ov.kind === "text" ? ov.text : ov.kind === "sticker" ? ov.emoji : `${ov.shape} shape`}>
+                              {ov.kind === "text" ? ov.text : ov.kind === "sticker" ? ov.emoji : ov.kind === "image" ? `🖼 ${ov.path.split(/[\\/]/).pop()}` : `${ov.shape} shape`}
+                            </span>
+                            <button type="button" aria-label={`Remove overlay ${idx + 1}`} onClick={() => setDoc({ ...vid, overlays: (vid.overlays ?? []).filter((_, i) => i !== idx) })} className="rounded px-1 transition hover:bg-red-500/10 hover:text-[var(--danger)]">✕</button>
+                          </div>
+                          <div className="flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
+                            <label>Starts <input type="number" step={0.1} min={0} value={ov.startSecs} aria-label={`Overlay ${idx + 1} start seconds`} className="w-14 rounded bg-(--fill-2) px-1 py-0.5 text-[11px] text-[var(--text-primary)] outline-none" onChange={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) patchOv(idx, { startSecs: clamp(v, 0, ov.endSecs) } as Partial<VideoOverlay>); }} /></label>
+                            <label>Ends <input type="number" step={0.1} min={0} value={ov.endSecs} aria-label={`Overlay ${idx + 1} end seconds`} className="w-14 rounded bg-(--fill-2) px-1 py-0.5 text-[11px] text-[var(--text-primary)] outline-none" onChange={(e) => { const v = Number(e.target.value); if (Number.isFinite(v)) patchOv(idx, { endSecs: clamp(v, ov.startSecs + 0.1, vid.trimEndSecs - vid.trimStartSecs) } as Partial<VideoOverlay>); }} /></label>
+                            <span>s (rel. trim)</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <select value={ov.animIn ?? "none"} aria-label={`Overlay ${idx + 1} enter animation`} className="ui-select-ghost flex-1 text-[11px]" onChange={(e) => patchOv(idx, { animIn: e.target.value as OverlayAnim } as Partial<VideoOverlay>)}>
+                              {OVERLAY_ANIMS.map((a) => <option key={a} value={a}>{a}</option>)}
+                            </select>
+                            <select value="" aria-label={`Overlay ${idx + 1} position preset`} className="ui-select-ghost flex-1 text-[11px]" onChange={(e) => { const p = presets.find(([, x, y]) => `${x},${y}` === e.target.value); if (p) patchOv(idx, { x: p[1], y: p[2] } as Partial<VideoOverlay>); }}>
+                              <option value="">Move to…</option>
+                              {presets.map(([label, x, y]) => <option key={label} value={`${x},${y}`}>{label}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                );
+              })()}
             </div>
             </div>
             <div className={groupClass("export")}>

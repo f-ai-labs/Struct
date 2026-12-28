@@ -21,6 +21,7 @@ import {
   requestOpenMediaEditor,
   type MediaEditorOps,
   type MediaEditorState,
+  type VideoOverlay,
 } from "./mediaEditorState";
 import { githubCreateIssue, githubIssues, githubRepos } from "./github";
 import type { QnaAnswer, QnaOption, QnaQuestion } from "./utils/QNA";
@@ -573,7 +574,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
   },
   run_command: {
     description:
-      "Run a shell command (builds, tests, git, package managers…) and capture stdout/stderr.",
+      "Run a shell command (builds, tests, git, package managers…) and capture stdout/stderr. Never run npm/pnpm/yarn/bun install as generic setup: first use the already-open workspace and installed dependencies. Install only when the user explicitly asks or a concrete missing-dependency error proves it is required.",
     parameters: {
       type: "object",
       properties: {
@@ -1035,7 +1036,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
   },
   media_editor_apply: {
     description:
-      "Apply edits to whatever is open in the Media Editor, then return the new state with a fresh snapshot image so you can verify. Image: adjustments {brightness,contrast,saturation (0-300, 100=neutral), blur (px), grayscale (0-100)} or flat fields of the same names, rotation (0/90/180/270), flip_h/flip_v, crop {x,y,width,height} as 0..1 fractions of the image (or null to clear), resize_width (export px), add_text {text,x,y,size,color} and add_stroke {color,size,points:[{x,y}]} with 0..1 fraction coordinates, clear_strokes/clear_texts, reset, undo. Video: trim_start_secs, trim_end_secs, seek_secs. export_file:true writes the result to a NEW file (<name>.edited… / <name>.trimmed.mp4) without overwriting the source. Image: vignette (0-100 edge darkening), sepia/invert adjustments, brush opacity via add_stroke.opacity. Video: adjustments are baked into exports; loop, volume (0..1), and extract_frame (saves a JPEG of the playhead frame next to the video).",
+      "Apply edits to whatever is open in the Media Editor, then return the new state with a fresh snapshot image so you can verify. Image: adjustments {brightness,contrast,saturation (0-300, 100=neutral), blur (px), grayscale (0-100)} or flat fields of the same names, rotation (0/90/180/270), flip_h/flip_v, crop {x,y,width,height} as 0..1 fractions of the image (or null to clear), resize_width (export px), add_text {text,x,y,size,color} and add_stroke {color,size,points:[{x,y}]} with 0..1 fraction coordinates, clear_strokes/clear_texts, reset, undo. Video: trim_start_secs, trim_end_secs, seek_secs. export_file:true writes the result to a NEW file (<name>.edited… / <name>.trimmed.mp4) without overwriting the source. Image: vignette (0-100 edge darkening), sepia/invert adjustments, brush opacity via add_stroke.opacity. Video: adjustments are baked into exports; loop, volume (0..1), and extract_frame (saves a JPEG of the playhead frame next to the video). Video overlays/effects: add_overlay (timed text/shape/sticker/image with start_secs/end_secs relative to trim start and anim_in/anim_out none|fade|slide_up|slide_left|pop|bounce), update_overlay {index,patch}, delete_overlay_index, clear_overlays, effects (replace preset list: vignette,grain,glitch,pixelate,warm,cool,vintage,sharpen,letterbox). Exports render overlays/effects via the native Rust compositor when available, else ffmpeg filters.",
     parameters: {
       type: "object",
       properties: {
@@ -1062,6 +1063,11 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
         delete_shape_index: { type: "integer", description: "Remove the shape at this index." },
         clear_shapes: { type: "boolean" },
         clear_redactions: { type: "boolean" },
+        add_overlay: { type: "object", description: "Video: add a TIMED overlay (CapCut-style). {kind: text|shape|sticker|image, start_secs, end_secs (relative to trim start), anim_in/anim_out: none|fade|slide_up|slide_left|pop|bounce}. text: {text,x,y (CENTER anchor 0..1),size (fraction of width),color,bg_color?,bg_opacity?}. shape: {shape: rect|line,x,y (TOP-LEFT 0..1),width,height,color,filled,thickness,opacity}. sticker: {emoji,x,y,size}. image: {path (absolute or relative to video folder),x,y (top-left),width,opacity} for picture-in-picture/watermarks." },
+        update_overlay: { type: "object", description: "Video: patch one overlay: {index (0-based), patch: {…same fields as add_overlay, only changed keys…}}." },
+        delete_overlay_index: { type: "integer", description: "Video: remove the overlay at this index." },
+        clear_overlays: { type: "boolean", description: "Video: remove all overlays." },
+        effects: { type: "array", items: { type: "string" }, description: "Video: REPLACE the whole-clip effect preset list. Ids: vignette, grain, glitch, pixelate, warm, cool, vintage, sharpen, letterbox. Baked into exports (native renderer when available)." },
         fade_in_secs: { type: "number", description: "Video: fade-in seconds on export." },
         fade_out_secs: { type: "number", description: "Video: fade-out seconds on export." },
         reverse: { type: "boolean", description: "Video: reverse the trimmed range on export." },
@@ -1914,7 +1920,7 @@ async function executeToolUncached(
   const summarizeMediaState = (s: MediaEditorState): string =>
     s.kind === "image"
       ? `Image ${s.width}x${s.height}, adjustments=${JSON.stringify(s.adjustments)}, exposure=${s.exposure}, temperature=${s.temperature}, tint=${s.tint}, sharpen=${s.sharpen}, vignette=${s.vignette}, rotation=${s.rotation}, flipH=${s.flipH}, flipV=${s.flipV}, crop=${s.crop ? JSON.stringify(s.crop) : "none"}, resizeWidth=${s.resizeWidth ?? "source"}, border=${s.borderWidth} ${s.borderColor}, cornerRadius=${s.cornerRadius}, offset=${JSON.stringify(s.offset)}, brushStrokes=${s.strokes.length}, texts=${s.texts.length}, shapes=${(s.shapes ?? []).length}, redactions=${(s.redactions ?? []).length}`
-      : `Video ${s.width ?? "?"}x${s.height ?? "?"} duration=${s.durationSecs.toFixed(2)}s, trim=${s.trimStartSecs.toFixed(2)}s..${s.trimEndSecs.toFixed(2)}s, playhead=${s.currentSecs.toFixed(2)}s, offset=${JSON.stringify(s.offset)}, rotation=${s.rotation}, flipH=${s.flipH}, flipV=${s.flipV}, exportSpeed=${s.exportSpeed}, exportHeight=${s.exportHeight ?? "source"}, crf=${s.exportCrf}, fades=${s.fadeInSecs}/${s.fadeOutSecs}s, reverse=${s.reverse}, mute=${s.muteAudio}, caption=${s.captionEnabled ? JSON.stringify(s.captionText) : "off"}, crop=${s.crop ? JSON.stringify(s.crop) : "none"}, denoise=${s.denoise}, deinterlace=${s.deinterlace}, stabilize=${s.stabilize}, normalizeAudio=${s.normalizeAudio}, audioGain=${s.audioVolumeDb}dB, loopCount=${s.loopCount}, boomerang=${s.boomerang}`;
+      : `Video ${s.width ?? "?"}x${s.height ?? "?"} duration=${s.durationSecs.toFixed(2)}s, trim=${s.trimStartSecs.toFixed(2)}s..${s.trimEndSecs.toFixed(2)}s, playhead=${s.currentSecs.toFixed(2)}s, offset=${JSON.stringify(s.offset)}, rotation=${s.rotation}, flipH=${s.flipH}, flipV=${s.flipV}, exportSpeed=${s.exportSpeed}, exportHeight=${s.exportHeight ?? "source"}, crf=${s.exportCrf}, fades=${s.fadeInSecs}/${s.fadeOutSecs}s, reverse=${s.reverse}, mute=${s.muteAudio}, caption=${s.captionEnabled ? JSON.stringify(s.captionText) : "off"}, crop=${s.crop ? JSON.stringify(s.crop) : "none"}, denoise=${s.denoise}, deinterlace=${s.deinterlace}, stabilize=${s.stabilize}, normalizeAudio=${s.normalizeAudio}, audioGain=${s.audioVolumeDb}dB, loopCount=${s.loopCount}, boomerang=${s.boomerang}, effects=${JSON.stringify(s.effects ?? [])}, overlays=${JSON.stringify(s.overlays ?? [])}`;
 
   if (name === "open_browser_preview") {
     const url = typeof args.url === "string" ? args.url.trim() : "";
@@ -3002,6 +3008,67 @@ async function executeToolUncached(
         }
         if (args.clear_shapes === true) ops.clearShapes = true;
         if (args.clear_redactions === true) ops.clearRedactions = true;
+        // Timed video overlays (text/shape/sticker/image) + effect presets.
+        // Times (start_secs/end_secs) are relative to the trimmed clip start.
+        const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+        const overlayPatch = (o: Record<string, unknown>): Record<string, unknown> => {
+          const p: Record<string, unknown> = {};
+          const put = (key: string, v: unknown) => { if (v !== undefined) p[key] = v; };
+          put("kind", str(o.kind));
+          put("text", str(o.text));
+          put("emoji", str(o.emoji));
+          put("path", str(o.path));
+          put("shape", str(o.shape));
+          put("color", str(o.color));
+          put("bgColor", str(o.bg_color) ?? str(o.bgColor));
+          put("x", num(o.x));
+          put("y", num(o.y));
+          put("width", num(o.width));
+          put("height", num(o.height));
+          put("size", num(o.size));
+          put("thickness", num(o.thickness));
+          put("opacity", num(o.opacity));
+          put("bgOpacity", num(o.bg_opacity) ?? num(o.bgOpacity));
+          put("startSecs", num(o.start_secs) ?? num(o.startSecs));
+          put("endSecs", num(o.end_secs) ?? num(o.endSecs));
+          put("animIn", str(o.anim_in) ?? str(o.animIn));
+          put("animOut", str(o.anim_out) ?? str(o.animOut));
+          if (typeof o.filled === "boolean") p.filled = o.filled;
+          if (typeof o.bold === "boolean") p.bold = o.bold;
+          return p;
+        };
+        if (args.clear_overlays === true) ops.clearOverlays = true;
+        if (num(args.delete_overlay_index) !== undefined) ops.deleteOverlayIndex = Math.round(num(args.delete_overlay_index) as number);
+        if (args.add_overlay && typeof args.add_overlay === "object") {
+          const raw = args.add_overlay as Record<string, unknown>;
+          const p = overlayPatch(raw);
+          const kind = p.kind;
+          const usable =
+            (kind === "text" && typeof p.text === "string" && (p.text as string).trim()) ||
+            (kind === "sticker" && typeof p.emoji === "string" && (p.emoji as string).trim()) ||
+            (kind === "image" && typeof p.path === "string" && (p.path as string).trim()) ||
+            kind === "shape";
+          if (usable) {
+            ops.addOverlay = {
+              startSecs: 0, endSecs: 3, x: 0.5, y: 0.5,
+              ...p,
+            } as unknown as VideoOverlay;
+          }
+        }
+        if (args.update_overlay && typeof args.update_overlay === "object") {
+          const u = args.update_overlay as Record<string, unknown>;
+          const idx = num(u.index);
+          const patchRaw = (u.patch && typeof u.patch === "object" ? u.patch : {}) as Record<string, unknown>;
+          if (idx !== undefined) {
+            ops.updateOverlay = {
+              index: Math.round(idx),
+              patch: overlayPatch(patchRaw) as Partial<VideoOverlay>,
+            };
+          }
+        }
+        if (Array.isArray(args.effects)) {
+          ops.effects = args.effects.filter((e): e is string => typeof e === "string");
+        }
         if (num(args.delete_text_index) !== undefined) ops.deleteTextIndex = Math.round(num(args.delete_text_index) as number);
         if (num(args.delete_shape_index) !== undefined) ops.deleteShapeIndex = Math.round(num(args.delete_shape_index) as number);
         if (args.add_shape && typeof args.add_shape === "object") {
@@ -4000,6 +4067,131 @@ export function stabilizeStreamingMarkdown(text: string): string {
   return text;
 }
 
+/**
+ * Pre-flight validation for a parsed tool call. Returns an error string to
+ * feed back to the model (WITHOUT executing) when required arguments are
+ * missing or the argument blob never parsed as JSON (`_raw`). This is the
+ * main anti-hallucination guard: a call like read_file({}) or
+ * write_file({path}) gets corrected by the model instead of executing a
+ * garbage invocation whose generic failure invites guessing loops.
+ */
+export function validateToolArgs(
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (typeof args._raw === "string") {
+    return (
+      `Arguments for "${name}" were not valid JSON: ${args._raw.slice(0, 160)}. ` +
+      `Re-emit the call with a valid JSON arguments object — quotes around strings, no trailing commas.`
+    );
+  }
+  if (!isToolName(name)) return null; // MCP tools are dynamic; server validates.
+  const params = TOOL_JSON_SCHEMAS[name].parameters;
+  // Empty strings are legitimate values for these two (clear a file / delete matched text).
+  const allowEmpty = new Set(["content", "replace"]);
+  const missing = (params.required ?? []).filter((key) => {
+    const v = args[key];
+    return (
+      v === undefined ||
+      v === null ||
+      (typeof v === "string" && v.trim() === "" && !allowEmpty.has(key))
+    );
+  });
+  if (missing.length === 0) return null;
+  const valid = Object.keys(params.properties ?? {});
+  return (
+    `Missing required argument(s) for "${name}": ${missing.join(", ")}. ` +
+    `Valid arguments: ${valid.join(", ") || "(none)"}. ` +
+    `Re-emit the call including every required argument with a verified value — do not guess paths or values you have not checked.`
+  );
+}
+
+/**
+ * True when the model output looks like a tool call that was cut off
+ * mid-stream (an opening tool tag with no closing tag). Such output parses
+ * to zero calls; without detecting it, the turn silently ends on prose that
+ * often claims the work was done.
+ */
+export function hasTruncatedToolMarkup(text: string): boolean {
+  const pairs: Array<[RegExp, RegExp]> = [
+    [/<tool_call\b[^>]*>/gi, /<\/tool_call\s*>/gi],
+    [/<function_call\b[^>]*>/gi, /<\/function_call\s*>/gi],
+    [/<invoke\b[^>]*>/gi, /<\/invoke\s*>/gi],
+    [/<function=[^>\s]+>/gi, /<\/function\s*>/gi],
+  ];
+  for (const [open, close] of pairs) {
+    const opens = text.match(open)?.length ?? 0;
+    const closes = text.match(close)?.length ?? 0;
+    if (opens > closes) return true;
+  }
+  // A dangling fence whose body mentions a tool name is also a cut-off call.
+  if (/```(?:json|tool_call)?\s*$/i.test(text.trimEnd())) return false;
+  const fenceStart = text.lastIndexOf("```");
+  if (fenceStart >= 0) {
+    const tail = text.slice(fenceStart);
+    const fenceCount = text.match(/```/g)?.length ?? 0;
+    if (fenceCount % 2 === 1 && /"(?:name|tool)"\s*:/.test(tail)) return true;
+  }
+  return false;
+}
+
+/** Per-tool execution budgets (ms). One hung tool must never freeze a turn. */
+export function toolTimeoutMs(name: string, args: Record<string, unknown>): number {
+  if (name === "run_command") {
+    const secs = typeof args.timeout_secs === "number" ? args.timeout_secs : 120;
+    return (Math.min(Math.max(secs, 10), 1800) + 30) * 1000;
+  }
+  if (name === "spawn_agents") return 15 * 60_000;
+  if (name.startsWith("higgsfield_")) return 10 * 60_000;
+  if (name.startsWith("media_")) return 5 * 60_000;
+  if (name.startsWith("web_") || name === "http_request") return 90_000;
+  if (name.startsWith("gmail_") || name.startsWith("spotify_") || name.startsWith("github_")) return 60_000;
+  if (name.startsWith("computer_")) return 120_000;
+  if (name.startsWith("mcp_")) return 180_000;
+  return 180_000;
+}
+
+/**
+ * Race a tool execution against its timeout and an abort signal. The
+ * underlying native/MCP call may keep running in the background (Tauri
+ * invokes cannot be cancelled), but the agent loop always unblocks and the
+ * model gets an explicit timeout result instead of spinning forever.
+ */
+export async function withToolTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  toolName: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new Error("__ABORTED__");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `"${toolName}" timed out after ${Math.round(ms / 1000)}s and was abandoned. ` +
+                  `Do not retry the identical call — narrow the target (a file range instead of a whole tree, a specific path/URL), or explain the blocker.`,
+              ),
+            ),
+          ms,
+        );
+        if (signal) {
+          onAbort = () => reject(new Error("__ABORTED__"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Build a `<tool_result>` block to feed back to the model. */
 export function formatToolResult(result: ToolResult): string {
   const status = result.ok ? "success" : "error";
@@ -4183,6 +4375,7 @@ Git (workspace):
 - \`git_status()\`, \`git_diff(staged?)\`, \`git_commit(message)\`
 System:
 - \`run_command(command, cwd?, timeout_secs?, background?)\` — use \`background=true\` to start a long-running process such as a website dev server without waiting for it to exit.
+- Do not run dependency installation commands as a first step or generic precaution. Use the workspace and dependencies already present; install only when the user explicitly asks, or a concrete missing-dependency error proves the project needs it.
 - \`env_info()\`
 - \`analyze_project_structure()\`
 - \`open_browser_preview(url)\` — open a website or running local development server in Struct's browser tab when the user asks to preview it.
@@ -4215,6 +4408,7 @@ Agent swarms:
 For website previews, start the dev server with \`run_command(..., background=true)\` so the tool does not wait for the server to stop. Use the localhost URL printed by the server, then call \`open_browser_preview(url)\`.
 
 ## HOW TO ACT (strict)
+0. When the app supplies an open workspace, active file, or Media Editor document, use that exact context. Never ask the user which folder/file they mean or list the workspace again to rediscover it.
 1. Only use tools when the user clearly asks for live/external info (news, "latest" anything, docs) or file/system work. Otherwise answer normally without mentioning or emitting tools.
 2. Emit the block EXACTLY like this (no code fences, no surrounding prose if possible):
 <tool_call>

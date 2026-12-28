@@ -40,6 +40,9 @@ import {
   nativeAccToCalls,
   parseToolCalls,
   toolCategory,
+  toolTimeoutMs,
+  validateToolArgs,
+  withToolTimeout,
   type EditorContext,
   type NativeToolAcc,
   type ToolCall,
@@ -362,12 +365,17 @@ async function runChildAgent(
   };
   const send = async (): Promise<Response> => {
     try {
-      return await providerFetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(buildBody()),
-        signal: options.signal,
-      });
+      return await withToolTimeout(
+        providerFetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(buildBody()),
+          signal: options.signal,
+        }),
+        180_000,
+        "provider request (sub-agent)",
+        options.signal,
+      );
     } catch (error) {
       if (options.signal.aborted) {
         throw new Error("aborted", { cause: error });
@@ -568,6 +576,8 @@ async function runChildTool(
   if (call.name === "spawn_agents") {
     return { ok: false, output: "Sub-agents cannot spawn other sub-agents." };
   }
+  const swarmArgError = validateToolArgs(call.name, call.arguments);
+  if (swarmArgError) return { ok: false, output: swarmArgError };
   if (call.name.startsWith("mcp_")) {
     return {
       ok: false,
@@ -635,14 +645,19 @@ async function runChildTool(
   if (desktop === "virtual" && call.name.startsWith("computer_") && getDesktop) {
     try {
       const session = await getDesktop();
-      return await executeTool(
+      return await withToolTimeout(
+        executeTool(
+          call.name,
+          call.arguments,
+          options.workspaceRoot,
+          options.editor,
+          undefined,
+          session,
+          { noVision },
+        ),
+        toolTimeoutMs(call.name, call.arguments),
         call.name,
-        call.arguments,
-        options.workspaceRoot,
-        options.editor,
-        undefined,
-        session,
-        { noVision },
+        options.signal,
       );
     } catch (error) {
       return {
@@ -654,7 +669,12 @@ async function runChildTool(
     }
   }
   try {
-    return await executeTool(call.name, call.arguments, options.workspaceRoot, options.editor, undefined, undefined, { noVision });
+    return await withToolTimeout(
+      executeTool(call.name, call.arguments, options.workspaceRoot, options.editor, undefined, undefined, { noVision }),
+      toolTimeoutMs(call.name, call.arguments),
+      call.name,
+      options.signal,
+    );
   } catch (error) {
     return {
       ok: false,

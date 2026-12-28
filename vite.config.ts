@@ -22,9 +22,11 @@ export default defineConfig(({ mode }) => {
     clearScreen: false,
     server: {
       // Read by scripts/electron-dev.mjs, which spawns Electron with this URL.
-      // strictPort: false lets Vite pick the next free port if 5173 is taken.
+      // Keep the dev origin stable so browser auth storage survives restarts.
+      // If 5173 is busy, stop the other server instead of silently switching
+      // to a new origin with a separate localStorage session.
       port: 5173,
-      strictPort: false,
+      strictPort: true,
     },
   }
 })

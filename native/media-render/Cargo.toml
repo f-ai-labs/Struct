@@ -1,0 +1,20 @@
+[package]
+name = "struct-media-render"
+version = "0.1.0"
+edition = "2021"
+description = "Struct's own video compositor: timed overlays, animations and effects rendered natively in Rust. Decode/encode stay with ffmpeg (pipes); this binary owns the picture."
+license = "MIT"
+
+[[bin]]
+name = "struct-media-render"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fontdue = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

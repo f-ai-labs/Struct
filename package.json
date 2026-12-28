@@ -16,6 +16,7 @@
     "check:supabase-env": "node scripts/check-supabase-env.mjs",
     "build": "npm run build:freellmapi && npm run build:freecad && tsc -b && vite build",
     "build:freellmapi": "node scripts/build-freellmapi.mjs",
+    "build:media-render": "node scripts/build-media-render.mjs",
     "build:freecad": "node scripts/build-freecad.mjs",
     "build:electron:renderer": "npm run build",
     "build:desktop": "node scripts/desktop-build.mjs",
@@ -157,6 +158,10 @@
       {
         "from": "licenses/freecad-mcp-MIT.txt",
         "to": "licenses/freecad-mcp-MIT.txt"
+      },
+      {
+        "from": "native/media-render/dist",
+        "to": "media-render"
       }
     ],
     "directories": {

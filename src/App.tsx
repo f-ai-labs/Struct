@@ -7,7 +7,7 @@
 //cant guarantee that this codebase is free of bugs or security vulnerabilities. Use at your own risk. The author is not responsible for any damage or loss caused by the use of this codebase.
 //
 //       last modified : 10/10/26
-import { lazy, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
+import { lazy, memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "./i18n";
 import ChatHistorySidebar from "../components/ChatHistorySidebar.tsx";
@@ -124,6 +124,10 @@ import {
   stripToolCalls,
   toolCategory,
   TOOL_JSON_SCHEMAS,
+  validateToolArgs,
+  hasTruncatedToolMarkup,
+  toolTimeoutMs,
+  withToolTimeout,
   type NativeToolAcc,
   type ToolCall,
 } from "./agentic";
@@ -275,6 +279,7 @@ function deriveTitle(messages: Message[]): string {
 }
 
 const SHARED_WS_KEY = "neo.ide.workspaceRoot";
+const PACKAGE_INSTALL_COMMAND = /\b(?:npm\s+(?:install|i|ci)|pnpm\s+(?:install|i|add)|yarn\s+(?:install|add)|bun\s+(?:install|i|add))\b/i;
 
 /** Parse a PromptBar model key of the form `providerId:modelName`
  *  (e.g. `"openai:gpt-4o"`) back into its provider + model. Returns `null` when
@@ -417,6 +422,8 @@ interface QueuedMessage {
   context?: string;
   attachments?: MessageAttachment[];
 }
+
+const MemoMediaEditor = memo(MediaEditor);
 
 export default function App() {
   // const [onOpenTerminal, setOpenTerminal] = useState(false);
@@ -597,6 +604,7 @@ export default function App() {
     id: string;
     tool: string;
     resolve: (approved: boolean) => void;
+    timer?: ReturnType<typeof setTimeout>;
   } | null>(null);
   /** Tools the user allowed for the rest of this session via the approval gate. */
   const sessionApprovedToolsRef = useRef<Set<string>>(new Set());
@@ -604,6 +612,7 @@ export default function App() {
   const questionRef = useRef<{
     id: string;
     resolve: (answer: QnaAnswer | null) => void;
+    timer?: ReturnType<typeof setTimeout>;
   } | null>(null);
   const MAX_CHECKPOINTS = 2;
 
@@ -767,6 +776,15 @@ export default function App() {
       return { path: r.path, note: `Video generated with ${r.model}.` };
     },
     [settings, workspaceRoot],
+  );
+  const handleMediaAiEdit = useCallback(
+    (prompt: string) => aiEditOpenMedia(prompt),
+    [aiEditOpenMedia],
+  );
+  const handleMediaAiGenerate = useCallback(
+    (kind: "image" | "video", prompt: string) =>
+      generateOpenMedia({ kind, prompt }).then((result) => result.path ?? ""),
+    [generateOpenMedia],
   );
   const openBrowserPreview = useCallback((input: string) => {
     const url = normalizeBrowserPreviewUrl(input);
@@ -1738,7 +1756,20 @@ export default function App() {
     // Abort the in-flight request. The stream loop detects the abort and
     // finalizes whatever content we collected so far. The run is *not*
     // invalidated here — the partial output must still be committed.
+    // Also settle any pending approval/question and let tool executions race
+    // the abort signal — otherwise Stop appears to do nothing while the loop
+    // is parked in a tool call or waiting on a dialog.
     streamControllerRef.current?.abort();
+    const pendingApproval = approvalRef.current;
+    if (pendingApproval?.timer) clearTimeout(pendingApproval.timer);
+    pendingApproval?.resolve(false);
+    approvalRef.current = null;
+    setPendingApproval(null);
+    const pendingQuestion = questionRef.current;
+    if (pendingQuestion?.timer) clearTimeout(pendingQuestion.timer);
+    pendingQuestion?.resolve(null);
+    questionRef.current = null;
+    setPendingQuestion(null);
     setIsLoading(false);
   };
 
@@ -2044,7 +2075,7 @@ export default function App() {
   // Ref mirror of the focused tab path for the async agent loop. Set via an
   // effect so we never write refs during render.
   const activeEditorRef = useRef<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     // eslint-disable-next-line react-hooks/immutability -- ref mirror for async callbacks
     activeEditorRef.current = activeEditorPath;
   }, [activeEditorPath]);
@@ -2094,6 +2125,7 @@ export default function App() {
     const pending = approvalRef.current;
     if (!pending || pending.id !== id) return;
     if (scope === "session") sessionApprovedToolsRef.current.add(pending.tool);
+    if (pending.timer) clearTimeout(pending.timer);
     setPendingApproval(null);
     approvalRef.current = null;
     pending.resolve(true);
@@ -2103,6 +2135,7 @@ export default function App() {
   const handleDenyTool = (id: string) => {
     const pending = approvalRef.current;
     if (!pending || pending.id !== id) return;
+    if (pending.timer) clearTimeout(pending.timer);
     setPendingApproval(null);
     approvalRef.current = null;
     pending.resolve(false);
@@ -2111,14 +2144,25 @@ export default function App() {
   /** Ask the user to approve a destructive tool call. */
   const requestApproval = (id: string, tool: string): Promise<boolean> =>
     new Promise<boolean>((resolve) => {
-      approvalRef.current?.resolve(false); // resolve any stale dialog
-      approvalRef.current = { id, tool, resolve };
+      const stale = approvalRef.current;
+      if (stale?.timer) clearTimeout(stale.timer);
+      stale?.resolve(false); // resolve any stale dialog
+      // Auto-deny after 120s: an approval dialog the user never sees (scrolled
+      // away, other view open) must not hang the turn forever.
+      const timer = setTimeout(() => {
+        if (approvalRef.current?.id !== id) return;
+        approvalRef.current = null;
+        setPendingApproval(null);
+        resolve(false);
+      }, 120_000);
+      approvalRef.current = { id, tool, resolve, timer };
     });
 
   /** Resolve the pending ask_user question (`null` = skipped/aborted). */
   const answerQuestion = useCallback((answer: QnaAnswer | null) => {
     const pending = questionRef.current;
     if (!pending) return;
+    if (pending.timer) clearTimeout(pending.timer);
     questionRef.current = null;
     setPendingQuestion(null);
     pending.resolve(answer);
@@ -2128,8 +2172,17 @@ export default function App() {
   const askUser = useCallback(
     (question: QnaQuestion) =>
       new Promise<QnaAnswer | null>((resolve) => {
-        questionRef.current?.resolve(null); // resolve any stale question
-        questionRef.current = { id: question.id, resolve };
+        const stale = questionRef.current;
+        if (stale?.timer) clearTimeout(stale.timer);
+        stale?.resolve(null); // resolve any stale question
+        // Expire unanswered questions so a hidden dialog can't freeze the turn.
+        const timer = setTimeout(() => {
+          if (questionRef.current?.id !== question.id) return;
+          questionRef.current = null;
+          setPendingQuestion(null);
+          resolve(null);
+        }, 600_000);
+        questionRef.current = { id: question.id, resolve, timer };
         setPendingQuestion(question);
       }),
     [],
@@ -2445,11 +2498,30 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
     try {
       while (!signal.aborted) {
         let step: { done: boolean; value?: Uint8Array };
+        // Idle-stall guard: a provider (especially a local model) can stop
+        // sending bytes mid-stream and leave reader.read() pending forever.
+        // 120s without a single chunk ends the round with whatever arrived.
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
         try {
-          step = await reader.read();
+          step = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) => {
+              idleTimer = setTimeout(() => reject(new Error("__STALL__")), 120_000);
+            }),
+          ]);
         } catch (e) {
           if (signal.aborted) break;
+          if (e instanceof Error && e.message === "__STALL__") {
+            try {
+              await reader.cancel();
+            } catch {
+              /* already closed */
+            }
+            break;
+          }
           throw e;
+        } finally {
+          if (idleTimer) clearTimeout(idleTimer);
         }
         if (step.done) break;
 
@@ -2534,12 +2606,17 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
         const nonStreamUrl = endpoint.includes("streamGenerateContent")
           ? endpoint.replace("streamGenerateContent", "generateContent")
           : endpoint;
-        const fallbackRes = await platformFetch(nonStreamUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(nonStreamBody),
+        const fallbackRes = await withToolTimeout(
+          platformFetch(nonStreamUrl, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(nonStreamBody),
+            signal,
+          }),
+          180_000,
+          "provider request (non-streaming retry)",
           signal,
-        });
+        );
         if (fallbackRes.ok) {
           const data = (await fallbackRes.json().catch(() => null)) as JsonDict | null;
           if (data) {
@@ -2756,6 +2833,7 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
     attachments: MessageAttachment[] = [],
   ) => {
     const trimmed = (overrideText ?? message).trim();
+    const rootAtSend = localStorage.getItem(SHARED_WS_KEY)?.trim() || workspaceRoot;
     if (!trimmed && attachments.length === 0) return;
     if (isLoading) {
       // The agent is mid-run: queue instead of interrupting it.
@@ -2847,7 +2925,7 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
         createdAt: now,
         updatedAt: now,
         settings,
-        ...(workspaceRoot ? { workspaceRoot } : {}),
+        ...(rootAtSend ? { workspaceRoot: rootAtSend } : {}),
       };
       setSessions((prev) => [newSession, ...prev]);
       setActiveSessionId(newId);
@@ -2891,7 +2969,32 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
 
     const toolAllowance = settings.toolAllowance ?? "all";
     const agentic = shouldUseAgenticMode(trimmed) && toolAllowance !== "none";
-    const activeEditorAtSend = activeEditorRef.current;
+    const activeEditorAtSend = activeEditorPath;
+    const mediaApiAtSend = getMediaEditorApi();
+    const mediaDocumentAtSend = mediaApiAtSend?.getState() ?? null;
+    const mediaTask =
+      !!mediaDocumentAtSend &&
+      (mainView === "media" ||
+        /\b(image|photo|picture|video|media|canvas|frame|warmer|cooler|brightness|contrast|saturat|crop|rotat|trim|blur|filter|exposure|color|colour|background)\b/i.test(trimmed));
+    const mediaSnapshotAtSend =
+      agentic && mediaTask && !visionUnsupported(settings)
+        ? await mediaApiAtSend?.snapshotDataUrl().catch(() => null)
+        : null;
+    const explicitMediaEdit =
+      mediaTask &&
+      /\b(make|edit|adjust|change|crop|rotat|trim|warm|cool|bright|dark|saturat|blur|filter|exposure|add|remove|erase|resize|flip|export)\b/i.test(trimmed);
+    const packageInstallExplicitlyRequested =
+      !/\b(?:nothing|no need|don't|do not|never|avoid|without)\b.{0,48}\b(?:install|npm|pnpm|yarn|bun|dependenc|package|module)\b/i.test(trimmed) &&
+      (/\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b/i.test(trimmed) ||
+        /\b(?:install|add)\s+(?:the\s+)?(?:project\s+)?(?:dependencies|packages|modules|libraries)\b/i.test(trimmed));
+    if (mediaSnapshotAtSend && agentHistory.length > 0) {
+      const lastIndex = agentHistory.length - 1;
+      const lastMessage = agentHistory[lastIndex];
+      agentHistory[lastIndex] = {
+        ...lastMessage,
+        images: [...(lastMessage.images ?? []), mediaSnapshotAtSend],
+      };
+    }
 
     // Build the agent's environment suffix: a high-level project map,
     // open tabs, and any MCP tools exposed by enabled servers.
@@ -2913,16 +3016,16 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
             })
         )
       : Promise.resolve([]);
-    if (agentic && workspaceRoot) {
+    if (agentic && rootAtSend && !mediaTask) {
       try {
-        const projectMap = await getProjectContext(workspaceRoot);
-        promptSuffix += `${projectMap}\n\n`;
+        const projectMap = await getProjectContext(rootAtSend);
+        promptSuffix += `The user already opened this workspace: ${rootAtSend}. Use this as the default project; do not ask which folder they mean unless they explicitly refer to a different folder.\n${projectMap}\n\n`;
       } catch {
         /* fallback to simple listing if indexing fails */
         try {
-          const entries = await invoke<FsEntry[]>("fs_list_dir", { path: workspaceRoot });
+          const entries = await invoke<FsEntry[]>("fs_list_dir", { path: rootAtSend });
           const names = entries.map((e) => (e.is_dir ? `${e.name}/` : e.name));
-          promptSuffix += `Workspace root: ${workspaceRoot}\nEntries: ${names.slice(0, 25).join(", ")}\n`;
+          promptSuffix += `The user already opened this workspace: ${rootAtSend}. Use it as the default project; do not ask which folder they mean unless they explicitly refer to another folder.\nEntries: ${names.slice(0, 25).join(", ")}\n`;
         } catch {
           /* no listing available — continue without it */
         }
@@ -2932,30 +3035,48 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
     let userFileNote = "";
     if (agentic) {
       const rel = (p: string): string =>
-        workspaceRoot && p.startsWith(workspaceRoot)
-          ? p.slice(workspaceRoot.length).replace(/^[\\/]+/, "")
+        rootAtSend && p.startsWith(rootAtSend)
+          ? p.slice(rootAtSend.length).replace(/^[\\/]+/, "")
           : p;
+      if (mediaDocumentAtSend) {
+        const mediaDetails =
+          mediaDocumentAtSend.kind === "image"
+            ? `Image ${mediaDocumentAtSend.width}×${mediaDocumentAtSend.height}; rotation ${mediaDocumentAtSend.rotation}°; adjustments ${JSON.stringify(mediaDocumentAtSend.adjustments)}; crop ${JSON.stringify(mediaDocumentAtSend.crop)}; ${mediaDocumentAtSend.strokes.length} strokes, ${mediaDocumentAtSend.texts.length} text overlays.`
+            : `Video ${mediaDocumentAtSend.width ?? "?"}×${mediaDocumentAtSend.height ?? "?"}, ${mediaDocumentAtSend.durationSecs.toFixed(2)} seconds; playhead ${mediaDocumentAtSend.currentSecs.toFixed(2)} seconds; trim ${mediaDocumentAtSend.trimStartSecs.toFixed(2)}–${mediaDocumentAtSend.trimEndSecs.toFixed(2)} seconds; rotation ${mediaDocumentAtSend.rotation}°.`;
+        promptSuffix += `\n\nACTIVE MEDIA EDITOR DOCUMENT: ${mediaDocumentAtSend.path}\n${mediaDetails}\nTreat references to “this”, “it”, or the open media as this exact document. The current rendered canvas/frame is attached to the user's message. For media-editing requests, do not list or search workspace folders and do not ask the user for a path. Use the supplied state and snapshot to edit this document directly with media_editor_apply; call media_editor_snapshot only if a fresh view is needed, and once after the edit to verify it.`;
+      }
       const openTabs = editorTabsRef.current;
       if (openTabs.length > 0) {
         promptSuffix += `\n\nOpen editor tabs: ${openTabs.map((t) => rel(t.path)).join(", ")}`;
         const activeTab = openTabs.find((t) => t.path === activeEditorAtSend) ?? null;
-        if (activeTab) {
+        if (activeTab || activeEditorAtSend) {
           const dirOf = (p: string): string => {
             const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
             return i > 0 ? p.slice(0, i) : p;
           };
-          promptSuffix += `\nThe ACTIVE file the user is viewing: ${rel(activeTab.path)} (folder: ${dirOf(activeTab.path)}). Treat references to "this file" or "the current file" as this one. All relative paths resolve against this folder. Work ONLY on this file — do NOT browse, describe, or summarize other files/folders unless explicitly asked.`;
+          const activePath = activeTab?.path ?? activeEditorAtSend!;
+          promptSuffix += `\nThe ACTIVE file the user has open: ${rel(activePath)} (folder: ${dirOf(activePath)}). Treat references to "this file" or "the current file" as this one. Use this open file and the already-open workspace; do not ask the user which file or folder they mean.`;
           const MAX_INLINE = 4000;
-          const bodyText =
-            activeTab.content.length <= MAX_INLINE
-              ? activeTab.content
-              : `${activeTab.content.slice(0, MAX_INLINE)}\n...[truncated - call read_active_file or read_file for more]`;
-          promptSuffix += `\n\nCurrent contents of ${rel(activeTab.path)}:\n${bodyText}\n(end of ${rel(activeTab.path)})`;
-          userFileNote = `(Working file: ${rel(activeTab.path)} — its complete source is already in your system context above. Start analyzing it immediately; do not ask for it.)`;
+          let activeContent = activeTab?.content ?? null;
+          if (activeContent === null) {
+            try {
+              activeContent = await invoke<string>("fs_read_file", { path: activePath });
+            } catch {
+              activeContent = null;
+            }
+          }
+          if (activeContent !== null) {
+            const bodyText =
+              activeContent.length <= MAX_INLINE
+                ? activeContent
+                : `${activeContent.slice(0, MAX_INLINE)}\n...[truncated - call read_active_file or read_file for more]`;
+            promptSuffix += `\n\nCurrent contents of ${rel(activePath)}:\n${bodyText}\n(end of ${rel(activePath)})`;
+            userFileNote = `(Working file: ${rel(activePath)} — its contents are already in your system context. Start with this file; do not ask for a path or list the workspace.)`;
+          }
         }
-      } else if (workspaceRoot) {
-        promptSuffix += `\n\nNo files are currently open in the editor. If the task is ambiguous, use list_dir or search_files to locate the right file before reading.`;
-      } else if (homeRoot) {
+      } else if (rootAtSend && !mediaTask) {
+        promptSuffix += `\n\nThe user already opened this workspace: ${rootAtSend}. Use it as the default project and do not ask which folder they mean. If a specific file is needed, inspect this workspace first.`;
+      } else if (homeRoot && !mediaTask) {
         promptSuffix += `\n\nNo project folder is open — your default working directory is ${homeRoot}. Relative paths (like ".") resolve there; use absolute paths for anything outside it. You may list, read and search any folder the user asks about.`;
       }
 
@@ -3151,10 +3272,12 @@ MCP call rules:
           // ("Sure! Let's use the web_search function...") or emit an EMPTY
           // code fence instead of actually emitting a call. Nudge them to
           // emit a real block instead of ending.
+          const truncatedMarkup = agentic && hasTruncatedToolMarkup(raw);
           if (
             agentic &&
             nudgeCount < 2 &&
-            /(\b(function call|tool call|tool_call|read_file|list_dir|search_files|web_search|web_fetch)\b|web search|search the web|fetch (the |this |that )?url|```|<[a-z_]+\s*\/?>|\b\w+_\w+\(\)|\bcall\s+(read|list|get|search)_|(?:can'?t|cannot|unable to|don't have|do not have).{0,30}\b(access|use|call).{0,20}\btools?\b)/i.test(raw)
+            (truncatedMarkup ||
+            /(\b(function call|tool call|tool_call|read_file|list_dir|search_files|web_search|web_fetch)\b|web search|search the web|fetch (the |this |that )?url|```|<[a-z_]+\s*\/?>|\b\w+_\w+\(\)|\bcall\s+(read|list|get|search)_|(?:can'?t|cannot|unable to|don't have|do not have).{0,30}\b(access|use|call).{0,20}\btools?\b)/i.test(raw))
           ) {
             nudgeCount++;
             // Tailor the example to what the user actually asked for: a web
@@ -3168,10 +3291,16 @@ MCP call rules:
               : `{"name": "list_dir", "arguments": {"path": "."}}`;
             agentHistory.push({
               role: "user",
-              content:
-                `You claimed or described tool access but did not actually emit a call. You have real tools. Reply with EXACTLY ONE real tool-call block as your entire message:\n<tool_call>\n${example}\n</tool_call>\nNo prose, no code fences, no capability disclaimers.`,
+              content: truncatedMarkup
+                ? `Your last reply contained an INCOMPLETE tool call — it was cut off before the closing tag, so NOTHING was executed. Do not claim that work was done. Re-emit the complete call as your entire message:\n<tool_call>\n${example}\n</tool_call>\nIf the intended arguments were large (e.g. file content), split the work into smaller calls instead of one huge one.`
+                : `You claimed or described tool access but did not actually emit a call. You have real tools. Reply with EXACTLY ONE real tool-call block as your entire message:\n<tool_call>\n${example}\n</tool_call>\nNo prose, no code fences, no capability disclaimers.`,
             });
             continue;
+          }
+          if (truncatedMarkup) {
+            setError(
+              "The model's response was cut off in the middle of a tool call, so nothing was executed. Send a follow-up or switch models.",
+            );
           }
           break;
         }
@@ -3243,6 +3372,18 @@ MCP call rules:
           return toolPermissions[category] !== false;
         };
         const allowedCalls = calls.filter(({ call, key }) => {
+          if (
+            call.name === "run_command" &&
+            PACKAGE_INSTALL_COMMAND.test(String(call.arguments.command ?? "")) &&
+            !packageInstallExplicitlyRequested
+          ) {
+            const output =
+              "Blocked an unrequested package install. Do not retry npm/pnpm/yarn/bun install. Use the already-open workspace, inspect its manifest and lockfile, and run the requested task with the dependencies already present. Ask before installing only if an actual missing-dependency error proves installation is required.";
+            resultsByKey.set(key, { ok: false, output });
+            const id = activityIds.get(key);
+            if (id) patchActivity(id, { status: "denied", error: output });
+            return false;
+          }
           if (isAllowedByToolAllowance(call.name)) return true;
           const output =
             toolAllowance === "none"
@@ -3257,7 +3398,7 @@ MCP call rules:
         });
 
         const effRoot =
-          workspaceRoot ??
+          rootAtSend ??
           (() => {
             const a = activeEditorRef.current;
             if (!a) return null;
@@ -3288,6 +3429,14 @@ MCP call rules:
           } else if (call.name === "search_files" && !String(args.pattern ?? "").trim()) {
             args.pattern = trimmed;
           }
+          // Anti-hallucination gate: never execute a call with missing
+          // required arguments or unparseable JSON args. Feed the problem
+          // back so the model re-emits a complete call instead of guessing
+          // at generic tool errors (the loop-and-invent failure mode).
+          const argError = validateToolArgs(call.name, args);
+          if (argError) {
+            return { ok: false, output: argError };
+          }
           // MCP tools are dynamic ("mcp_<server>_<tool>") — route them to
           // their server instead of the built-in executor.
           if (call.name.startsWith("mcp_")) {
@@ -3301,8 +3450,16 @@ MCP call rules:
               };
             }
             try {
-              return await callMcpTool(mcp.server, mcp.tool, args);
+              return await withToolTimeout(
+                callMcpTool(mcp.server, mcp.tool, args),
+                toolTimeoutMs(call.name, args),
+                call.name,
+                abortCtrl.signal,
+              );
             } catch (e) {
+              if (e instanceof Error && e.message === "__ABORTED__") {
+                return { ok: false, output: "Aborted by user." };
+              }
               return {
                 ok: false,
                 output: `MCP tool "${call.name}" failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -3314,7 +3471,7 @@ MCP call rules:
           // would only fail noisily ("not a git repository", "Unknown" type).
           // Keep them gated on an explicitly opened project folder instead.
           if (
-            !workspaceRoot &&
+            !rootAtSend &&
             (call.name === "analyze_project_structure" || call.name.startsWith("git_"))
           ) {
             return {
@@ -3419,7 +3576,12 @@ MCP call rules:
             },
           };
           try {
-            const result = await executeTool(call.name, args, effRoot, editor, swarm, undefined, { noVision: visionUnsupported(settings) });
+            const result = await withToolTimeout(
+              executeTool(call.name, args, effRoot, editor, swarm, undefined, { noVision: visionUnsupported(settings) }),
+              toolTimeoutMs(call.name, args),
+              call.name,
+              abortCtrl.signal,
+            );
             return {
               ok: result.ok,
               output: truncateToolOutput(result.output),
@@ -3427,6 +3589,9 @@ MCP call rules:
               images: result.images,
             };
           } catch (e) {
+            if (e instanceof Error && e.message === "__ABORTED__") {
+              return { ok: false, output: "Aborted by user." };
+            }
             return {
               ok: false,
               output: `Tool "${call.name}" crashed: ${e instanceof Error ? e.message : String(e)}`,
@@ -3484,6 +3649,11 @@ MCP call rules:
         for (const { call, key } of computerCalls) {
           const id = activityIds.get(key);
           if (!id) continue;
+          if (abortCtrl.signal.aborted) {
+            patchActivity(id, { status: "denied", error: "Aborted by user." });
+            resultsByKey.set(key, { ok: false, output: "Aborted by user." });
+            continue;
+          }
           let approved =
             !isDestructive(call.name) ||
             settings.autoApproveTools === true ||
@@ -3542,6 +3712,11 @@ MCP call rules:
         for (const { call, key } of mutating) {
           const id = activityIds.get(key);
           if (!id) continue;
+          if (abortCtrl.signal.aborted) {
+            patchActivity(id, { status: "denied", error: "Aborted by user." });
+            resultsByKey.set(key, { ok: false, output: "Aborted by user." });
+            continue;
+          }
 
           // Snapshot the file before the change so we can render a diff.
           let beforeContent: string | null = null;
@@ -3563,6 +3738,7 @@ MCP call rules:
           // A Read Only swarm can only do read-only work, so there is nothing
           // for the user to approve before spawning it.
           let approved =
+            (call.name === "media_editor_apply" && explicitMediaEdit) ||
             settings.autoApproveTools === true ||
             (toolAllowance === "read-only" && call.name === "spawn_agents") ||
             sessionApprovedToolsRef.current.has(call.name);
@@ -4200,12 +4376,12 @@ const handleAnimationComplete = () => {
                 in-progress edit — doc, adjustments, strokes, trim, pan,
                 undo history — survives a trip to Chat and back. */}
             <div className={mainView === "media" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-              <MediaEditor
+              <MemoMediaEditor
               visible={mainView === "media"}
               defaultVideoCrf={uiSettings.mediaVideoCrf}
               defaultExportSpeed={uiSettings.mediaExportSpeed}
-              onAiEdit={(prompt) => aiEditOpenMedia(prompt)}
-              onAiGenerate={(kind, prompt) => generateOpenMedia({ kind, prompt }).then((r) => r.path ?? "")}
+              onAiEdit={handleMediaAiEdit}
+              onAiGenerate={handleMediaAiGenerate}
             />
             </div>
             <BrowserPreview

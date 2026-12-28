@@ -129,12 +129,112 @@ export interface MediaEditorImageState {
   redactions: Redaction[];
 }
 
+/** Enter/exit animation for a timed video overlay (CapCut-style). */
+export type OverlayAnim = "none" | "fade" | "slide_up" | "slide_left" | "pop" | "bounce";
+
+/** Timed text overlay. Times are seconds relative to the trimmed clip start
+ *  (0 = trim start). x/y is the CENTER anchor as 0..1 fractions. */
+export interface VideoTextOverlay {
+  kind: "text";
+  text: string;
+  x: number;
+  y: number;
+  /** Font size as a fraction of frame width. */
+  size: number;
+  color: string;
+  bold?: boolean;
+  /** Optional backing box behind the text. */
+  bgColor?: string;
+  bgOpacity?: number;
+  startSecs: number;
+  endSecs: number;
+  animIn?: OverlayAnim;
+  animOut?: OverlayAnim;
+}
+
+/** Timed shape overlay. x/y is the TOP-LEFT corner as 0..1 fractions. */
+export interface VideoShapeOverlay {
+  kind: "shape";
+  shape: "rect" | "line";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  filled: boolean;
+  /** Stroke thickness as a fraction of frame width (unfilled rect/line). */
+  thickness: number;
+  opacity: number;
+  startSecs: number;
+  endSecs: number;
+  animIn?: OverlayAnim;
+  animOut?: OverlayAnim;
+}
+
+/** Timed emoji/sticker-glyph overlay. x/y is the CENTER anchor (0..1). */
+export interface VideoStickerOverlay {
+  kind: "sticker";
+  emoji: string;
+  x: number;
+  y: number;
+  /** Glyph size as a fraction of frame width. */
+  size: number;
+  startSecs: number;
+  endSecs: number;
+  animIn?: OverlayAnim;
+  animOut?: OverlayAnim;
+}
+
+/** Timed image overlay (picture-in-picture / watermark / sticker file).
+ *  x/y is the TOP-LEFT corner (0..1); width is a fraction of frame width. */
+export interface VideoImageOverlay {
+  kind: "image";
+  /** Image file path (absolute, or relative to the video's folder). */
+  path: string;
+  x: number;
+  y: number;
+  width: number;
+  opacity: number;
+  startSecs: number;
+  endSecs: number;
+  animIn?: OverlayAnim;
+  animOut?: OverlayAnim;
+}
+
+export type VideoOverlay = VideoTextOverlay | VideoShapeOverlay | VideoStickerOverlay | VideoImageOverlay;
+
+/** Whole-clip effect presets baked into the export (see EFFECT_PRESETS). */
+export type VideoEffectId =
+  | "vignette"
+  | "grain"
+  | "glitch"
+  | "pixelate"
+  | "warm"
+  | "cool"
+  | "vintage"
+  | "sharpen"
+  | "letterbox";
+
+export const VIDEO_EFFECT_IDS: VideoEffectId[] = [
+  "vignette",
+  "grain",
+  "glitch",
+  "pixelate",
+  "warm",
+  "cool",
+  "vintage",
+  "sharpen",
+  "letterbox",
+];
+
 export interface MediaEditorVideoState {
   kind: "video";
   path: string;
   durationSecs: number;
   width?: number;
   height?: number;
+  /** Source frame rate from ffprobe (used to timestamp frames for the Rust renderer). */
+  fps?: number;
   trimStartSecs: number;
   trimEndSecs: number;
   currentSecs: number;
@@ -181,6 +281,10 @@ export interface MediaEditorVideoState {
   loopCount: number;
   /** Append the reversed clip (forward + backward). */
   boomerang: boolean;
+  /** Timed overlay track (text/shape/sticker/image), times relative to trim start. */
+  overlays: VideoOverlay[];
+  /** Whole-clip effect preset ids baked into exports. */
+  effects: VideoEffectId[];
 }
 
 export type MediaEditorState = MediaEditorImageState | MediaEditorVideoState;
@@ -243,6 +347,12 @@ export interface MediaEditorOps {
   /** Write the current edit to a NEW file (<name>.edited… / .trimmed…) and
    *  report its path. Never overwrites the source. */
   exportFile?: boolean;
+  addOverlay?: VideoOverlay;
+  updateOverlay?: { index: number; patch: Partial<VideoOverlay> };
+  deleteOverlayIndex?: number;
+  clearOverlays?: boolean;
+  /** Replace the whole-clip effect preset list (sanitized to known ids). */
+  effects?: string[];
 }
 
 export interface MediaEditorApi {

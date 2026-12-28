@@ -412,9 +412,12 @@ export default function LoginModal({ open, onClose }: LoginModalProps) {
         if (typeof opener === "function") {
           void opener(dataUrl);
         } else {
-          // Plain browser build fallback (OAuth deep link isn't registered
-          // there, so desktop sign-in is what this app expects).
-          window.open(dataUrl, "_blank", "noopener");
+          // Plain browser build: navigate this tab (a window.open after the
+          // async pre-flight gets popup-blocked, and the custom scheme can't
+          // complete in a browser anyway). Supabase returns the code to this
+          // origin and handleOAuthRedirect() exchanges it on load.
+          window.location.href = dataUrl;
+          return;
         }
         setBusy(false);
       },
