@@ -425,6 +425,55 @@ interface QueuedMessage {
 
 const MemoMediaEditor = memo(MediaEditor);
 
+/** Phone-safe snapshot of a session: no API keys or hidden context. Tool
+ *  result images (media editor snapshots, generated media, screenshots) ride
+ *  along capped — recent messages only, ≤2 per message, size-limited. */
+function remoteSnapshot(session: ChatSession) {
+  const msgs = session.messagesLoaded === false ? [] : session.messages;
+  const imgIdx = new Set<number>();
+  let budget = 6;
+  for (let i = msgs.length - 1; i >= 0 && budget > 0; i--) {
+    if (msgs[i].images?.length) { imgIdx.add(i); budget -= 1; }
+  }
+  return {
+    id: session.id,
+    title: session.title,
+    updatedAt: session.updatedAt,
+    createdAt: session.createdAt,
+    workspaceRoot: session.workspaceRoot ?? null,
+    messageCount: session.messagesLoaded === false ? (session.messageCount ?? 0) : session.messages.length,
+    messages: msgs.map((m, i) => ({
+      role: m.role,
+      content: String(m.content ?? "").slice(0, 20000),
+      ...(imgIdx.has(i)
+        ? {
+            images: (m.images ?? [])
+              .filter((d) => typeof d === "string" && d.startsWith("data:") && d.length <= 1_500_000)
+              .slice(0, 2),
+          }
+        : {}),
+      ...(m.toolCalls?.length
+        ? { toolCalls: m.toolCalls.map((c) => ({ id: c.id, name: c.name })) }
+        : {}),
+      ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+      ...(m.toolName ? { toolName: m.toolName } : {}),
+      ...(m.model ? { model: m.model } : {}),
+      ...(m.provider ? { provider: m.provider } : {}),
+    })),
+    // Tool activity feed (the phone renders these like its own tool rows, so
+    // desktop-only tools — files, shell, git, computer, MCP — are visible).
+    activities: (session.activities ?? []).slice(-100).map((a) => ({
+      id: a.id,
+      tool: a.tool,
+      status: a.status,
+      messageIndex: a.messageIndex ?? 0,
+      output: a.output ? String(a.output).slice(0, 4000) : undefined,
+      error: a.error ? String(a.error).slice(0, 4000) : undefined,
+      durationMs: a.durationMs,
+    })),
+  };
+}
+
 export default function App() {
   // const [onOpenTerminal, setOpenTerminal] = useState(false);
   // Which tab of the bottom dock is visible (terminal/problems/debug/…).
@@ -539,6 +588,9 @@ export default function App() {
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  /** Latest loading flag + pending question for the phone remote bridge. */
+  const isLoadingRef = useRef(false);
+  const pendingQuestionRef = useRef<QnaQuestion | null>(null);
   // Exact prompt-token count the provider reported for the most recent round of
   // THIS conversation (0 = not measured yet → fall back to the char estimate).
   // Kept in component state, so it survives switching provider/model mid-chat.
@@ -546,11 +598,162 @@ export default function App() {
   const [settings, setSettings] = useState<AISettings>(DEFAULT_SETTINGS);
   const [restored, setRestored] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
   const [error, setError] = useState<string | null>(null);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   /** Latest active id for async session loads (avoids clobbering a switch). */
   const activeSessionIdRef = useRef<string | null>(null);
+  /** Latest session list + send/approval functions for the phone remote bridge. */
+  const sessionsRef = useRef<ChatSession[]>([]);
+  const remoteApiRef = useRef<{
+    sendMessage: (text: string, context?: string, attachments?: MessageAttachment[]) => Promise<void>;
+    selectSession: (id: string) => void;
+    newChat: () => void;
+    handleApproveTool: (id: string) => void;
+    handleDenyTool: (id: string) => void;
+    answerQuestion: (answer: QnaAnswer | null) => void;
+    stop: () => void;
+  } | null>(null);
+  const [pairInfo, setPairInfo] = useState<{ code: string; host: string; port: number; expiresAt: number } | null>(null);
+  useEffect(() => { sessionsRef.current = sessions; }, [sessions]);
+  /** Latest desktop error, so phone-triggered runs can report failures back. */
+  const errorRef = useRef<string | null>(null);
+  useEffect(() => { errorRef.current = error; }, [error]);
+  // Tell paired phones (via the main-process remote server) when chats change.
+  useEffect(() => {
+    if (!window.neoDesktop) return;
+    const t = setTimeout(() => {
+      void window.neoDesktop?.emit("remote:changed", { sessionId: activeSessionIdRef.current });
+    }, 800);
+    return () => clearTimeout(t);
+  }, [sessions, messages]);
+  // Struct Mobile remote bridge: the phone pairs over LAN and drives this
+  // window's real agent (sendMessage / approvals), main process relays HTTP.
+  useEffect(() => {
+    const desk = window.neoDesktop;
+    if (!desk) return;
+    const offs: Array<() => void> = [];
+    let cancelled = false;
+    const reply = (requestId: string, payload: unknown) => {
+      void desk.emit(`remote:reply:${requestId}`, payload);
+    };
+    const onEl = <T,>(ev: string, fn: (payload: T) => void) => {
+      // Cleanup-safe: listen() resolves async, and a StrictMode remount can
+      // unmount before it lands — an orphaned handler would double-deliver
+      // every phone request (duplicate messages). Unsubscribe immediately if
+      // this effect instance is already gone.
+      void desk.listen<T>(ev, (e) => fn(e.payload)).then((u) => {
+        if (cancelled) { try { u(); } catch { /* already gone */ } }
+        else offs.push(u);
+      });
+    };
+    // Dedupe by requestId: even a leaked duplicate handler must not run the
+    // same phone send twice.
+    const seenRequests = new Set<string>();
+    const claimRequest = (id: string): boolean => {
+      if (seenRequests.has(id)) return false;
+      seenRequests.add(id);
+      if (seenRequests.size > 100) {
+        const first = seenRequests.values().next().value;
+        if (first) seenRequests.delete(first);
+      }
+      return true;
+    };
+    onEl<{ code: string; host: string; port: number; expiresAt: number }>("remote:pairing", (p) => setPairInfo(p));
+    onEl<{ requestId: string }>("remote:get-sessions", (p) => {
+      reply(p.requestId, sessionsRef.current.map((s) => ({
+        id: s.id, title: s.title, updatedAt: s.updatedAt, createdAt: s.createdAt,
+        workspaceRoot: s.workspaceRoot ?? null,
+        messageCount: s.messagesLoaded === false ? (s.messageCount ?? 0) : s.messages.length,
+      })));
+    });
+    onEl<{ requestId: string; sessionId: string }>("remote:get-session", (p) => {
+      void (async () => {
+        let s = sessionsRef.current.find((x) => x.id === p.sessionId);
+        if (s && s.messagesLoaded === false) s = (await loadSessionById(p.sessionId)) ?? s;
+        reply(p.requestId, s ? remoteSnapshot(s) : null);
+      })();
+    });
+    onEl<{ requestId: string }>("remote:get-pending", (p) => {
+      const pend = approvalRef.current;
+      const q = pendingQuestionRef.current;
+      reply(p.requestId, {
+        approval: pend ? { id: pend.id, tool: pend.tool } : null,
+        question: q
+          ? { id: q.id, question: q.question, options: (q.options ?? []).map((o) => o.label) }
+          : null,
+      });
+    });
+    onEl<{ requestId: string; sessionId?: string | null; text?: string; attachments?: { path: string; name: string }[] }>("remote:send", (p) => {
+      if (!claimRequest(p.requestId)) return;
+      // Acknowledge immediately: the run itself streams back via
+      // session-updated/turn-done events. Holding the HTTP request open for
+      // the whole turn is what stalled and duplicated sends.
+      reply(p.requestId, { accepted: true });
+      void (async () => {
+        const api = remoteApiRef.current;
+        if (!api) return;
+        try {
+          // Never switch/abort a running turn: wait for the desktop to idle.
+          const idleDeadline = Date.now() + 300_000;
+          while (isLoadingRef.current && Date.now() < idleDeadline) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (p.sessionId && p.sessionId !== activeSessionIdRef.current) api.selectSession(p.sessionId);
+          else if (!p.sessionId) api.newChat();
+          // Session switches load messages asynchronously; sending against the
+          // previous chat's stale state corrupts the run. Wait until the
+          // target session is active and loaded (or a new empty chat is up).
+          const target = p.sessionId ?? null;
+          for (let i = 0; i < 60; i++) {
+            const active = sessionsRef.current.find((x) => x.id === activeSessionIdRef.current);
+            const ready = target === null
+              ? activeSessionIdRef.current === null
+              : activeSessionIdRef.current === target && active?.messagesLoaded !== false;
+            if (ready) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          const atts: MessageAttachment[] = (p.attachments ?? []).map((a) => ({
+            path: a.path,
+            name: a.name,
+            kind: "file" as const,
+          }));
+          if (atts.length > 0) requestOpenMediaEditor(atts[0].path);
+          const ctx = atts.length > 0 ? await buildAttachmentContext(atts.map((a) => a.path)).catch(() => "") : "";
+          await api.sendMessage(String(p.text ?? ""), ctx, atts);
+          // Desktop sendMessage reports provider failures via its error state
+          // instead of throwing — surface them to the phone either way.
+          await new Promise((r) => setTimeout(r, 80));
+          void desk.emit("remote:turn-done", {
+            sessionId: activeSessionIdRef.current,
+            error: errorRef.current ?? undefined,
+          });
+        } catch (err) {
+          void desk.emit("remote:turn-done", {
+            sessionId: activeSessionIdRef.current,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+    });
+    onEl<{ id: string; approved: boolean }>("remote:approval-answer", (p) => {
+      const api = remoteApiRef.current;
+      if (p.approved) api?.handleApproveTool(p.id);
+      else api?.handleDenyTool(p.id);
+    });
+    onEl<{ id: string; answer: QnaAnswer | null }>("remote:question-answer", (p) => {
+      remoteApiRef.current?.answerQuestion(p.answer ?? null);
+    });
+    onEl<Record<string, never>>("remote:interrupt", () => {
+      remoteApiRef.current?.stop();
+    });
+    void desk.emit("remote:request-pairing", {});
+    return () => {
+      cancelled = true;
+      for (const u of offs) { try { u(); } catch { /* already gone */ } }
+    };
+  }, []);
   // Keep only the active chat and the two most recent ones fully in memory.
   // Unloaded sessions stay on disk and are read back when opened.
   useEffect(() => {
@@ -598,6 +801,7 @@ export default function App() {
   const [swarmSelected, setSwarmSelected] = useState("");
   // Clarifying question the agent is waiting on (rendered by <QNA>).
   const [pendingQuestion, setPendingQuestion] = useState<QnaQuestion | null>(null);
+  useEffect(() => { pendingQuestionRef.current = pendingQuestion; }, [pendingQuestion]);
   const scrollRef = useRef<HTMLDivElement>(null);
   // Resolver for the pending destructive-tool approval dialog.
   const approvalRef = useRef<{
@@ -2156,6 +2360,8 @@ export default function App() {
         resolve(false);
       }, 120_000);
       approvalRef.current = { id, tool, resolve, timer };
+      // Also surface the approval on a paired phone (Struct Mobile remote).
+      void window.neoDesktop?.emit("remote:approval-request", { id, tool });
     });
 
   /** Resolve the pending ask_user question (`null` = skipped/aborted). */
@@ -2184,6 +2390,15 @@ export default function App() {
         }, 600_000);
         questionRef.current = { id: question.id, resolve, timer };
         setPendingQuestion(question);
+        // Also surface the question on a paired phone (Struct Mobile remote).
+        void window.neoDesktop?.emit("remote:question-request", {
+          id: question.id,
+          question: question.question,
+          header: question.header,
+          options: (question.options ?? []).map((o) => o.label),
+          multiple: question.multiple,
+          allowOther: question.allowOther,
+        });
       }),
     [],
   );
@@ -2354,6 +2569,35 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
         } catch {
           /* fall through to the normal error below */
         }
+      }
+    }
+
+    // Transient upstream failures (502/503/504, 429 rate limits): back off and
+    // retry the identical request a couple of times before giving up — remote
+    // (phone) runs hit these too and previously died on the first 502.
+    for (
+      let attempt = 0;
+      attempt < 2 &&
+      (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504);
+      attempt += 1
+    ) {
+      if (signal.aborted) throw new Error("__ABORTED__");
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const waitSeconds = Math.min(
+        5,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 2 * (attempt + 1),
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      try {
+        res = await platformFetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal,
+        });
+      } catch (netErr) {
+        if (signal.aborted) throw new Error("__ABORTED__", { cause: netErr });
+        throw netErr;
       }
     }
 
@@ -3983,6 +4227,18 @@ MCP call rules:
     }
   };
 
+  // Keep the phone remote bridge pointed at the latest closures (sendMessage
+  // is defined above; this assignment runs on every render after it exists).
+  remoteApiRef.current = {
+    sendMessage: (text, ctx, atts) => sendMessage(text, ctx ?? "", atts ?? []),
+    selectSession,
+    newChat,
+    handleApproveTool,
+    handleDenyTool,
+    answerQuestion,
+    stop: stopChat,
+  };
+
   // Latest sendMessage for the queue drainer, without re-running the effect
   // every time the (huge) function identity changes.
   const sendQueuedMessage = useEffectEvent((item: QueuedMessage) => {
@@ -4137,6 +4393,9 @@ const handleAnimationComplete = () => {
             setMainView("teams");
           }}
           workspaceRoot={workspaceRoot}
+          pairInfo={pairInfo}
+          onRotatePairCode={() => void window.neoDesktop?.emit("remote:rotate-pairing", {})}
+          onRevokePairTokens={() => void window.neoDesktop?.emit("remote:revoke-pairing", {})}
         />
         )}
         <div className="relative flex min-h-0 flex-1 overflow-hidden">

@@ -1,0 +1,179 @@
+namespace struct_fs_search
+
+// struct-fs-search — drop-in replacement for the Electron main-process
+// fs_search_files walker (searchRec in electron/main.cjs).
+//
+// The JS version reads each candidate file into a string and splits it into
+// a line array (two full-size allocations per file, constant GC churn). This
+// version scans ONE reused byte buffer in place: no per-line allocations, no
+// per-file buffers, output flushed in bounded chunks — flat RSS regardless
+// of tree size.
+//
+// Usage: struct-fs-search ROOT PATTERN content|name
+// Output lines mirror the JS format:
+//   content mode: <path>:<line>: <trimmed line>
+//   name mode:    <path>
+// Matches stop at 500 (the JS caller appends its truncation notice).
+
+priv const MAX_MATCHES: u64 = 500
+priv const MAX_FILE_BYTES: u64 = 1000000
+priv const FLUSH_AT: u64 = 262144
+
+priv fn is_skip(name: str) -> bool {
+    name == "node_modules" || name == ".git" || name == "target" || name == "dist" || name == ".next" || name == "build" || name == "__pycache__" || name == ".venv" || name == "venv"
+}
+
+priv fn lower_b(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn lowered(s: str) -> Vec<u8> {
+    let src = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(lower_b(src[i]))
+    }
+    out
+}
+
+// Case-insensitive (ASCII) substring test over hay[from..to] vs needle.
+priv fn contains_lower(hay: [u8], from: u64, to: u64, needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if to <= from || to - from < needle.len() { return false }
+    let i: u64 = from
+    while i + needle.len() <= to {
+        let j: u64 = 0
+        while j < needle.len() && lower_b(hay[i + j]) == needle[j] {
+            j += 1
+        }
+        if j == needle.len() { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+// Append "<path>:<line>: <trimmed line>\n" to out; returns 1 match found.
+priv fn emit_line(mut out: std.bytes.Bytes, path: str, line_no: u64, buf: [u8], from: u64, to: u64) -> u64 {
+    let a: u64 = from
+    let b: u64 = to
+    while a < b && is_space(buf[a]) { a += 1 }
+    while b > a && is_space(buf[b - 1]) { b -= 1 }
+    out.push_str(path)
+    out.push_byte(58)
+    out.push_u64(line_no)
+    out.push_str(": ")
+    out.push_bytes(buf[a..b])
+    out.push_byte(10)
+    1
+}
+
+// Scan one file's buffered bytes; returns matches emitted.
+priv fn scan_buffer(path: str, buf: [u8], needle: [u8], mut out: std.bytes.Bytes, budget: u64) -> u64 {
+    let n: u64 = buf.len()
+    let start: u64 = 0
+    let line_no: u64 = 1
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if buf[i] == 10 {
+            if found < budget && contains_lower(buf, start, i, needle) {
+                found += emit_line(mut out, path, line_no, buf, start, i)
+            }
+            start = i + 1
+            line_no += 1
+        }
+        i += 1
+    }
+    // Final segment always counts (mirrors JS String.split('\n'), which
+    // yields a trailing "" element when the file ends with a newline, and
+    // [""] for an empty file — observable with an empty pattern).
+    if found < budget && contains_lower(buf, start, n, needle) {
+        found += emit_line(mut out, path, line_no, buf, start, n)
+    }
+    found
+}
+
+priv fn flush_out(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() > 0 {
+        std.sys.Stdio.write_out(out.view_of())?
+        out.clear()
+    }
+}
+
+// Depth-first walk mirroring searchRec's traversal: entries in list order,
+// recursing into a directory at the point it is encountered.
+priv fn walk(dir: str, needle: [u8], in_content: bool, mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, budget: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if budget == 0 { return 0 }
+    let listed = try std.sys.Fs.list(dir)
+    let entries = match listed {
+        .Ok(es) => es,
+        .Err(_) => return 0,
+    }
+    let found: u64 = 0
+    for entry in entries {
+        if found >= budget { break }
+        if is_skip(entry.name) { continue }
+        let full: str = std.path.join(dir, entry.name)
+        if entry.kind == std.sys.FileKind.Dir {
+            found += walk(full, needle, in_content, mut out, mut buf, budget - found)?
+        } else if in_content {
+            let stat_r = try std.sys.Fs.stat(full)
+            let size: u64 = match stat_r {
+                .Ok(st) => st.len,
+                .Err(_) => continue,
+            }
+            if size > MAX_FILE_BYTES { continue }
+            buf.clear()
+            let read_r = try std.sys.Fs.read_into(full, mut buf)
+            match read_r {
+                .Err(_) => {},
+                .Ok(_) => {
+                    found += scan_buffer(full, buf.view_of(), needle, mut out, budget - found)
+                }
+            }
+            if out.len() >= FLUSH_AT {
+                flush_out(mut out)?
+            }
+        } else {
+            let pb: Vec<u8> = std.bytes.of_str(full)
+            if contains_lower(pb.view_of(), 0, pb.len(), needle) {
+                out.push_str(full)
+                out.push_byte(10)
+                found += 1
+                if out.len() >= FLUSH_AT {
+                    flush_out(mut out)?
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 {
+            std.sys.Stdio.eprintln("usage: struct-fs-search ROOT PATTERN content|name")
+            return 2
+        }
+        let root: str = a[0].clone()
+        let pattern: str = a[1]
+        let in_content: bool = a[2] == "content"
+        let needle: Vec<u8> = lowered(pattern)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FLUSH_AT)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+        let _matched: u64 = walk(root, needle.view_of(), in_content, mut out, mut buf, MAX_MATCHES)?
+        flush_out(mut out)?
+        0
+    }
+}
+
+test "lowered and contains" {
+    let n: Vec<u8> = lowered("HeLLo")
+    assert contains_lower(std.bytes.of_str("say hello world").view_of(), 0, 15, n.view_of())
+    assert !contains_lower(std.bytes.of_str("say bye").view_of(), 0, 7, n.view_of())
+}

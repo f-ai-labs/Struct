@@ -15,6 +15,7 @@ import {
   isSupabaseConfigured,
   supabaseUrl,
   supabaseAnonKey,
+  markExplicitSignOut,
 } from "./supabase";
 import { emit, invoke, isNativeRuntime } from "../native";
 
@@ -370,12 +371,25 @@ export async function getCurrentUser(): Promise<NeoUser | null> {
   if (!sb) return null;
   const { data, error } = await sb.auth.getSession();
   if (error || !data.session?.user) return null;
-  const { data: profile } = await sb
-    .from("profiles")
-    .select("display_name, avatar_url")
-    .eq("id", data.session.user.id)
-    .maybeSingle();
-  return toNeoUser(data.session.user, profile ?? undefined);
+  // Bound the profile enrichment: a stalled PostgREST round-trip must never
+  // make a valid session look signed-out (that was the "OAuth completes,
+  // app shows nothing" hang). Fall back to user-metadata identity.
+  const profile = await Promise.race([
+    (async () => {
+      try {
+        const r = await sb
+          .from("profiles")
+          .select("display_name, avatar_url")
+          .eq("id", data.session.user.id)
+          .maybeSingle();
+        return r.data ?? undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
+    new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 5000)),
+  ]);
+  return toNeoUser(data.session.user, profile);
 }
 
 /** Current Supabase access token for the trusted local IDE account bridge. */
@@ -511,6 +525,9 @@ export async function signOut(): Promise<void> {
   if (!isSupabaseConfigured) return;
   const sb = supabase();
   if (!sb) return;
+  // Flag first: only this explicit sign-out may wipe the shared session
+  // store (internal refresh-failure removals must not log every build out).
+  markExplicitSignOut();
   await sb.auth.signOut();
   void broadcastAuthChange();
 }
@@ -660,11 +677,14 @@ export async function handleOAuthRedirect(rawUrl?: string): Promise<void> {
         return;
       }
       const flowId = queryParams.get("sb_flow_id") ?? hashParams.get("sb_flow_id");
-      const { error } = await sb.auth.exchangeCodeForSession(code, flowId ? { flowId } : undefined);
+      console.warn("[auth] PKCE exchange starting (flowId:", flowId ? "present" : "none", ")");
+      const { data: exchangeData, error } = await sb.auth.exchangeCodeForSession(code, flowId ? { flowId } : undefined);
       if (error) {
+        console.warn("[auth] PKCE exchange failed:", error.message || error);
         await broadcastAuthError(authErrorMessage(error));
         return;
       }
+      console.warn("[auth] PKCE exchange succeeded, session:", !!exchangeData?.session);
     }
     if (isNativeRuntime()) void invoke("oauth_loopback_stop").catch(() => undefined);
     // Accounts created before the DB trigger existed still get a profile row.
@@ -699,13 +719,17 @@ export function onAuthChanged(cb: (user: NeoUser | null) => void): () => void {
     return () => undefined;
   }
   const { data } = sb.auth.onAuthStateChange((_event, session) => {
-    void (async () => {
-      if (!session?.user) {
-        cb(null);
-        return;
-      }
-      cb(await getCurrentUser());
-    })();
+    if (!session?.user) {
+      cb(null);
+      return;
+    }
+    // Flip signed-in state SYNCHRONOUSLY from the session itself. The old
+    // code awaited getCurrentUser() (a profiles DB query) inside gotrue's
+    // notify — under lock contention that await could time out / return
+    // null, so a successful OAuth exchange left the UI signed-out until a
+    // full reload ("browser says signed in, app does nothing"). The profile
+    // enriches right after via bootstrapCloud in the App.
+    cb(toNeoUser(session.user));
   });
   return () => data.subscription.unsubscribe();
 }

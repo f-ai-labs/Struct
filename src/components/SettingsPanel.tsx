@@ -58,6 +58,7 @@ import {
   IoKeypadOutline,
   IoOpenOutline,
   IoPersonCircleOutline,
+  IoPhonePortraitOutline,
   IoSearch,
   IoServerOutline,
   IoShieldCheckmarkOutline,
@@ -218,6 +219,7 @@ export type SectionId =
   | "data"
   | "shortcuts"
   | "account"
+  | "pairing"
   | "about";
 
 interface SettingsPanelProps {
@@ -247,7 +249,13 @@ interface SettingsPanelProps {
   onOpenTeams?: () => void;
   /** Open workspace folder — used to discover a project-scoped `.mcp.json`. */
   workspaceRoot?: string | null;
-  
+  /** Current phone-pairing info from the LAN remote server (null outside Electron). */
+  pairInfo?: { code: string; host: string; port: number; expiresAt: number } | null;
+  /** Issue a fresh one-time pairing code. */
+  onRotatePairCode?: () => void;
+  /** Revoke every paired phone's token. */
+  onRevokePairTokens?: () => void;
+
 }
 
 /* ── Small building blocks ─────────────────────────────────────────── */
@@ -386,6 +394,16 @@ const SECTIONS: SectionMeta[] = [
     hintKey: "settings.hintAccount",
     groupKey: "settings.navGroupPersonal",
     keywords: "profile email plan sign in sign out sync avatar name",
+  },
+  {
+    id: "pairing",
+    label: "Phone pairing",
+    hint: "Pair Struct Mobile over your Wi-Fi",
+    group: "Personal",
+    labelKey: "settings.pairing",
+    hintKey: "settings.hintPairing",
+    groupKey: "settings.navGroupPersonal",
+    keywords: "phone mobile pair pairing qr code lan wifi remote struct mobile app",
   },
   {
     id: "Theme",
@@ -551,6 +569,7 @@ const ACCENT_LABEL_KEYS: Record<string, string> = {
 /** Sidebar glyphs, one per section (VS Code-style category list). */
 const SECTION_ICONS: Record<SectionId, React.ReactNode> = {
   account: <IoPersonCircleOutline size={15} />,
+  pairing: <IoPhonePortraitOutline size={15} />,
   Theme: <IoColorFillSharp size={15} />,
   chat: <IoChatbubblesOutline size={15} />,
   editor: <IoFilmOutline size={15} />,
@@ -595,6 +614,9 @@ export default function SettingsPanel({
   onAccountRefresh,
   onOpenTeams,
   workspaceRoot = null,
+  pairInfo = null,
+  onRotatePairCode,
+  onRevokePairTokens,
 }: SettingsPanelProps) {
   const [section, setSection] = useState<SectionId>("Theme");
   const { t, language: selectedValue } = useTranslation(open);
@@ -2940,6 +2962,62 @@ export default function SettingsPanel({
                 <p className="pt-2 text-[10.5px] text-[var(--text-faint)]">
                   {t("settings.dashNote")} 
                 </p>
+              </div>
+            )}
+
+            {section === "pairing" && (
+              <div>
+                <SectionTitle>Struct Mobile</SectionTitle>
+                <p className="mb-3 max-w-xl text-[12px] leading-[1.55] text-(--text-muted)">
+                  Pair the Struct Mobile app with this computer: the phone then drives this
+                  desktop's agent — same chats, same project folders, approvals on the phone.
+                  Both devices must be on the same Wi-Fi.
+                </p>
+                {pairInfo ? (
+                  <>
+                    <Row
+                      title="Address (type this on the phone)"
+                      description={`Port ${pairInfo.port} · code expires ${new Date(pairInfo.expiresAt).toLocaleTimeString()} · codes are one-time and rotate after a successful pair.`}
+                    >
+                      <span className="font-mono text-[13px] text-(--text-primary)">
+                        {pairInfo.host}:{pairInfo.port}
+                      </span>
+                    </Row>
+                    <Row title="Pairing code">
+                      <span className="font-mono text-[20px] font-semibold tracking-[0.35em] text-(--text-primary)">
+                        {pairInfo.code}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onRotatePairCode?.()}
+                        className="shrink-0 rounded-md border border-(--border-strong) px-2.5 py-1 text-[11px] text-(--text-secondary) transition hover:bg-(--fill-2) hover:text-(--text-primary)"
+                      >
+                        New code
+                      </button>
+                    </Row>
+                    <Row
+                      title="Paired phones"
+                      description="Revoke access for every paired phone. Phones must pair again with a new code."
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (window.confirm("Revoke pairing for all phones?")) onRevokePairTokens?.();
+                        }}
+                        className="shrink-0 rounded-md px-2.5 py-1 text-[11px] text-danger transition hover:bg-(--fill-2)"
+                      >
+                        Revoke all
+                      </button>
+                    </Row>
+                  </>
+                ) : (
+                  <Row
+                    title="Pairing server unavailable"
+                    description="Open Struct as the desktop (Electron) app — the pairing server only runs there, not in the browser preview."
+                  >
+                    <span />
+                  </Row>
+                )}
               </div>
             )}
 

@@ -41,7 +41,7 @@ async function resilientFetch(input: RequestInfo | URL, init?: RequestInit): Pro
  * legacy supabase-js default key (`sb-<ref>-auth-token`) used to migrate
  * sessions saved by older builds out of localStorage.
  */
-const AUTH_STORAGE_KEY = "struct-auth-session";
+export const AUTH_STORAGE_KEY = "struct-auth-session";
 const LEGACY_STORAGE_KEY = (() => {
   try {
     return `sb-${new URL(supabaseUrl).hostname.split(".")[0]}-auth-token`;
@@ -65,6 +65,43 @@ const LEGACY_STORAGE_KEY = (() => {
 const memStore = new Map<string, string | null>();
 let storeLoaded = false;
 let storeLoadPromise: Promise<void> | null = null;
+
+/**
+ * Only an explicit user sign-out may wipe the SHARED session. supabase-js
+ * also calls removeItem internally when a token refresh fails (e.g. a
+ * stale per-origin copy from an older build refreshes first, rotates the
+ * token, and this copy's refresh then fails with invalid_grant) — letting
+ * that propagate to the shared file logged the user out everywhere,
+ * including fresh dev servers that had a perfectly good session.
+ */
+const SIGNOUT_FLAG_KEY = "struct-auth-explicit-signout";
+let explicitSignOut = false;
+
+/** Called by auth.signOut() before delegating to supabase-js. */
+export function markExplicitSignOut(): void {
+  explicitSignOut = true;
+  try {
+    window.localStorage.setItem(SIGNOUT_FLAG_KEY, "1");
+  } catch {
+    /* in-memory flag still applies to this window */
+  }
+}
+
+function consumeExplicitSignOut(): boolean {
+  let flagged = explicitSignOut;
+  try {
+    if (window.localStorage.getItem(SIGNOUT_FLAG_KEY) === "1") flagged = true;
+  } catch {
+    /* ignore */
+  }
+  explicitSignOut = false;
+  try {
+    window.localStorage.removeItem(SIGNOUT_FLAG_KEY);
+  } catch {
+    /* ignore */
+  }
+  return flagged;
+}
 
 function persistToMain(key: string, value: string | null): void {
   // Persist EVERY auth key (session + PKCE code verifier + …): OAuth may
@@ -92,24 +129,38 @@ async function ensureStoreLoaded(): Promise<void> {
     } catch {
       /* browser preview / IPC unavailable — localStorage fallback below */
     }
-    // Legacy migration: adopt a session saved under the old sb-<ref> key.
+    // Legacy migration: adopt a session saved under the old sb-<ref> key,
+    // then delete the legacy copy so this origin stops refreshing it
+    // independently (stale copies rotating the token caused the wipe-outs).
     if (!memStore.has(AUTH_STORAGE_KEY)) {
       try {
         const legacy = window.localStorage.getItem(LEGACY_STORAGE_KEY);
         if (legacy) {
           memStore.set(AUTH_STORAGE_KEY, legacy);
           persistToMain(AUTH_STORAGE_KEY, legacy);
+          window.localStorage.removeItem(LEGACY_STORAGE_KEY);
         }
       } catch {
         /* storage unavailable */
       }
+    }
+    // Sync this origin's localStorage forward to the shared session (any
+    // stale per-origin copy loses) and drop a leftover sign-out flag from a
+    // crashed/interrupted sign-out attempt — a present shared session wins.
+    try {
+      const sharedSession = memStore.get(AUTH_STORAGE_KEY);
+      if (sharedSession) window.localStorage.setItem(AUTH_STORAGE_KEY, sharedSession);
+      window.localStorage.removeItem(SIGNOUT_FLAG_KEY);
+      explicitSignOut = false;
+    } catch {
+      /* storage unavailable */
     }
     storeLoaded = true;
   })();
   await storeLoadPromise;
 }
 
-const authStorage = {
+export const authStorage = {
   async getItem(key: string): Promise<string | null> {
     await ensureStoreLoaded();
     if (memStore.has(key)) return memStore.get(key) ?? null;
@@ -136,7 +187,13 @@ const authStorage = {
     } catch {
       /* ignore */
     }
-    persistToMain(key, null);
+    if (key === AUTH_STORAGE_KEY) {
+      // Internal removals (failed refresh etc.) stay local to this origin;
+      // only an explicit sign-out wipes the shared store.
+      if (consumeExplicitSignOut()) persistToMain(key, null);
+    } else {
+      persistToMain(key, null);
+    }
   },
 };
 

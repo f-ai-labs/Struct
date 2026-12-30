@@ -17,6 +17,7 @@
     "build": "npm run build:freellmapi && npm run build:freecad && tsc -b && vite build",
     "build:freellmapi": "node scripts/build-freellmapi.mjs",
     "build:media-render": "node scripts/build-media-render.mjs",
+    "build:blood-fs-search": "node scripts/build-blood-fs-search.mjs",
     "build:freecad": "node scripts/build-freecad.mjs",
     "build:electron:renderer": "npm run build",
     "build:desktop": "node scripts/desktop-build.mjs",
@@ -162,6 +163,10 @@
       {
         "from": "native/media-render/dist",
         "to": "media-render"
+      },
+      {
+        "from": "native/blood/fs-search/dist",
+        "to": "blood"
       }
     ],
     "directories": {

@@ -25,7 +25,7 @@ export default defineConfig(({ mode }) => {
       // Keep the dev origin stable so browser auth storage survives restarts.
       // If 5173 is busy, stop the other server instead of silently switching
       // to a new origin with a separate localStorage session.
-      port: 5173,
+      port: 5174,
       strictPort: true,
     },
   }

@@ -61,6 +61,8 @@ const computerUse = require('./computerUse.cjs')
 const mcpScan = require('./mcpScan.cjs')
 /* Live view of virtual desktops: x11vnc + a local WebSocket proxy. */
 const vnc = require('./vnc.cjs')
+/* LAN pairing server for Struct Mobile (thin-client phone app). */
+const { startRemoteServer } = require('./remoteServer.cjs')
 
 /*Spotify OAuth loopback (Authorization Code + PKCE)
  * Spotify only accepts HTTPS or loopback redirect URIs, so the consent
@@ -160,6 +162,16 @@ function authOAuthListen() {
       // Hand the callback (code/error/state) to the renderer as a deep link;
       // handleOAuthRedirect() completes the PKCE exchange there. Close the
       // listener after forwarding — one sign-in, one callback.
+      try {
+        const stamp = new Date().toISOString()
+        const hasCode = url.searchParams.has('code')
+        const err = url.searchParams.get('error') || ''
+        const line = `${stamp} hit code=${hasCode} codeLen=${(url.searchParams.get('code') || '').length} error=${err} flowId=${url.searchParams.has('sb_flow_id') ? 'yes' : 'no'} deepLinkReady=${deepLinkReady}\n`
+        void readFile(join(app.getPath('userData'), 'oauth-loopback.log'), 'utf8')
+          .catch(() => '')
+          .then((prev) => writeFile(join(app.getPath('userData'), 'oauth-loopback.log'), prev + line, 'utf8'))
+          .catch(() => {})
+      } catch {}
       sendDeepLink(`agenticcoder://auth/callback${qs}`)
       authOAuthClose()
     })
@@ -382,6 +394,48 @@ function metaToEntry(full, st) {
 }
 const SKIP = { node_modules: 1, '.git': 1, target: 1, dist: 1, '.next': 1, build: 1, __pycache__: 1, '.venv': 1, venv: 1 }
 const SEARCH_LIMIT = 500
+
+/* Blood fs-search sidecar (native/blood/fs-search): locate the binary the
+ * same way as media_render_path (packaged extraResources, then dev dist/
+ * or build output). Returns null when unavailable → JS searchRec fallback. */
+function bloodFsSearchExe() {
+  const exe = process.platform === 'win32' ? 'struct-fs-search.exe' : 'struct-fs-search'
+  const cands = [
+    process.resourcesPath ? join(process.resourcesPath, 'blood', exe) : null,
+    join(__dirname, '..', 'native', 'blood', 'fs-search', 'dist', exe),
+    join(__dirname, '..', 'native', 'blood', 'fs-search', exe),
+  ].filter(Boolean)
+  for (const c of cands) { try { if (existsSync(c) && statSync(c).isFile()) return c } catch {} }
+  return null
+}
+
+function bloodFsSearch(root, pattern, inContent) {
+  const exe = bloodFsSearchExe()
+  if (!exe) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (v) => { if (!settled) { settled = true; resolve(v) } }
+    let child
+    try {
+      child = spawn(exe, [root, pattern, inContent ? 'content' : 'name'], { stdio: ['ignore', 'pipe', 'ignore'] })
+    } catch { done(null); return }
+    const chunks = []
+    let bytes = 0
+    const timer = setTimeout(() => { try { child.kill() } catch {} }, 120000)
+    child.stdout.on('data', (d) => {
+      bytes += d.length
+      if (bytes > 16 * 1024 * 1024) { try { child.kill() } catch {}; return }
+      chunks.push(d)
+    })
+    child.on('error', () => { clearTimeout(timer); done(null) })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code !== 0) { done(null); return }
+      const text = Buffer.concat(chunks).toString('utf8')
+      done(text ? text.replace(/\n$/, '').split('\n') : [])
+    })
+  })
+}
 async function searchRec(root, pattern, inContent, out) {
   if (out.length >= SEARCH_LIMIT) return
   let entries
@@ -1765,6 +1819,15 @@ async function invoke(cmd, a) {
     return out
   }
   if (cmd === 'fs_search_files') {
+    // Preferred engine: the native Blood sidecar (native/blood/fs-search) —
+    // same output format, but the scan runs in a disposable process with a
+    // single reused read buffer instead of inflating the main-process JS
+    // heap with a string + line array per file. Falls back to searchRec.
+    const bloodOut = await bloodFsSearch(String(a.path), String(a.pattern !== undefined ? a.pattern : ''), a.content === true).catch(() => null)
+    if (bloodOut) {
+      if (bloodOut.length >= SEARCH_LIMIT) bloodOut.push('... truncated at ' + SEARCH_LIMIT + ' matches')
+      return bloodOut
+    }
     const out = []
     await searchRec(String(a.path), String(a.pattern !== undefined ? a.pattern : ''), a.content === true, out)
     if (out.length >= SEARCH_LIMIT) out.push('... truncated at ' + SEARCH_LIMIT + ' matches')
@@ -2103,8 +2166,56 @@ ipcMain.handle('neo:native-invoke', async (_e, cmd, a) => {
   if (typeof cmd !== 'string') throw new Error('Native command name must be a string')
   return invoke(cmd, a || {})
 })
+/* Renderer replies to remote (phone) requests land here instead of being
+ * broadcast: payloads may contain whole chats. */
+const remotePending = new Map()
+function remoteRequest(type, payload, timeoutMs = 15_000) {
+  const requestId = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { remotePending.delete(requestId); reject(new Error(`desktop did not answer ${type}`)) }, timeoutMs)
+    remotePending.set(requestId, (reply) => { clearTimeout(timer); resolve(reply) })
+    emitToRenderer(`remote:${type}`, { requestId, ...(payload || {}) })
+  })
+}
+let remoteServer = null
 ipcMain.handle('neo:event:emit', (_e, ev, payload) => {
   if (typeof ev !== 'string' || !/^[\w:/-]+$/.test(ev)) throw new Error('Invalid event name')
+  if (ev.startsWith('remote:reply:')) {
+    const id = ev.slice('remote:reply:'.length)
+    remotePending.get(id)?.(payload)
+    remotePending.delete(id)
+    return
+  }
+  if (ev === 'remote:changed') {
+    remoteServer?.broadcast({ type: 'session-updated', ...(payload || {}) })
+    return
+  }
+  if (ev === 'remote:approval-request') {
+    remoteServer?.broadcast({ type: 'approval-request', ...(payload || {}) })
+    return
+  }
+  if (ev === 'remote:question-request') {
+    remoteServer?.broadcast({ type: 'question-request', ...(payload || {}) })
+    return
+  }
+  if (ev === 'remote:turn-done') {
+    remoteServer?.broadcast({ type: 'turn-done', ...(payload || {}) })
+    return
+  }
+  if (ev === 'remote:rotate-pairing') {
+    const info = remoteServer?.rotatePairCode()
+    if (info) emitToRenderer('remote:pairing', info)
+    return
+  }
+  if (ev === 'remote:revoke-pairing') {
+    remoteServer?.revokeAllTokens()
+    remoteServer?.broadcast({ type: 'revoked' })
+    return
+  }
+  if (ev === 'remote:request-pairing') {
+    if (remoteServer) emitToRenderer('remote:pairing', remoteServer.pairingInfo())
+    return
+  }
   emitToRenderer(ev, payload)
 })
 ipcMain.on('neo:deep-link:ready', (ev) => {
@@ -2162,6 +2273,16 @@ if (gotLock) {
     }
     handleDeepLink(process.argv)
     createWindow()
+    try {
+      remoteServer = startRemoteServer({
+        dataDir: join(app.getPath('userData'), 'remote'),
+        deliver: (event, payload) => emitToRenderer(event, payload),
+        request: remoteRequest,
+        onPairing: (info) => emitToRenderer('remote:pairing', info),
+      })
+    } catch (error) {
+      console.warn('[remote] failed to start:', error)
+    }
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
   }).catch((e) => { console.error('[electron] Struct failed to start:', e); app.quit() })
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
@@ -2174,6 +2295,7 @@ if (gotLock) {
     try { llamacpp.stopServer() } catch {}
     try { computerUse.shutdown() } catch {}
     try { vnc.shutdown() } catch {}
+    try { remoteServer?.close() } catch {}
     freellmapi.stop()
   })
 }
