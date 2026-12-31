@@ -5,6 +5,7 @@
 # Struct
 
 **A fast, local-first AI coding agent — in a single native window.**
+**Still in early development so dont expect much**
 
 Struct is a desktop chat interface for AI coding agents. It brings its own agent loop,
 a workspace-aware tool set, local model support, and an encrypted key store — all in
