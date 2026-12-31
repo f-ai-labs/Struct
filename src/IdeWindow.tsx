@@ -5,6 +5,8 @@
 // Standalone Monaco IDE window (?window=ide): folder tree + tabs + editor,
 // backed by the same native fs invokes the agent tools use. Opened from the
 // "IDE" button next to VNC in the main window (open_ide_window in main.cjs).
+//inside the main chat interface, the folder selected on the top left corner is the folder the ide will always be set in on launch and while you can
+// change the folder path in the ide itself it always reverts back to the folder set inside the main chat interface every reload
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as monaco from "monaco-editor";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
@@ -16,11 +18,11 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { IconType } from "react-icons";
-import { BiDockBottom, BiDockLeft, BiDockRight, } from "react-icons/bi";
+import { BiDockBottom, BiDockLeft, BiDockRight, BiDockTop, } from "react-icons/bi";
 import { IoIosGitNetwork } from "react-icons/io";
 import { VscNewFolder } from "react-icons/vsc";
 import { FaFileCirclePlus } from "react-icons/fa6";
-import ScrambledText from "../src/component/ScrambledText";
+// import ScrambledText from "../src/component/ScrambledText";
 import {
   IoFolderOpenOutline,
   IoRefreshOutline,
@@ -118,8 +120,9 @@ interface MenuDef {
   label: string;
   items: { label: string; action: () => void; disabled?: boolean; shortcut?: string }[];
 }
-
-const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
+//node modules and other folders might be important sometimes so only pycache is skipped
+const SKIP_DIRS = new Set(["__pycache__"]);
+//100 mb max files supported and you can change it but id keep it at 100 million bytes
 const MAX_EDIT_BYTES = 100_000_000;
 
 function langFor(path: string): string {
@@ -131,6 +134,7 @@ function langFor(path: string): string {
     cpp: "cpp", cc: "cpp", cxx: "cpp", hpp: "cpp", java: "java", go: "go", sh: "shell", bash: "shell",
     yml: "yaml", yaml: "yaml", sql: "sql", php: "php", rb: "ruby", swift: "swift", lua: "lua",
     cs: "csharp", fs: "fsharp", vb: "vb", pl: "perl", r: "r", kt: "kotlin", scala: "scala",
+    blood : "blood"
   };
   return map[ext] ?? "plaintext";
 }
@@ -504,15 +508,15 @@ export default function IdeWindow() {
     if (!term) {
       term = new XTerm({
         cursorBlink: true,
-        fontSize: 12,
+        fontSize: 13,
         fontFamily: "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-        scrollback: 5000,
+        scrollback: 10000,
         allowTransparency: true,
         theme: {
           background: "#0f1014",
           foreground: "#d6d8de",
-          cursor: "#7aa2f7",
-          selectionBackground: "#3b4261",
+          cursor: "#e7e9ee",
+          selectionBackground: "#010101",
         },
       });
       const fitAddon = new FitAddon();
@@ -594,7 +598,7 @@ export default function IdeWindow() {
     void startTerminal(root);
   }, [desk, root, showTerminal, startTerminal]);
 
-  // Kill the shell when the IDE window closes.
+  //Kill the shell when the IDE window closes.
   useEffect(
     () => () => {
       terminalSeqRef.current += 1;
@@ -773,7 +777,7 @@ export default function IdeWindow() {
   return (
     <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       {/* Top bar */}
-      <header className="flex h-10 shrink-0 items-center gap-2 bg-[var(--bg-panel)] px-4 py-2 rounded-lg">
+      <header className="flex h-10 shrink-0 items-center gap-2  px-4 py-2 rounded-lg">
         <div className="flex items-center gap-2 pr-2">
           <img src={structIcon} alt="" className="h-5 w-5 rounded" draggable={false} />
         </div>
@@ -803,7 +807,7 @@ export default function IdeWindow() {
               type="button"
               onMouseDown={(e) => e.stopPropagation()}
               onClick={() => setOpenMenu((prev) => (prev === menu.label ? null : menu.label))}
-              className={`rounded px-2 py-1 text-[11.5px] transition-colors hover:bg-(--fill-2) ${
+              className={`rounded px-2 py-1 text-[12.5px] transition-colors hover:bg-(--fill-2) bg-(--fill-0) ${
                 openMenu === menu.label ? "bg-(--fill-2) text-[var(--text-primary)]" : "text-[var(--text-secondary)]"
               }`}
             >
@@ -830,6 +834,7 @@ export default function IdeWindow() {
             )}
           </div>
         ))}
+        
 
         {/* <button
           type="button"
@@ -840,10 +845,33 @@ export default function IdeWindow() {
           <IoFolderOpenOutline size={14} />
           <span>Open Folder</span>
         </button> */}
-
-        <span className="min-w-0 flex-1 truncate px-2 text-center font-mono text-[11px] text-[var(--text-muted)]">
+          <input
+          placeholder={root ?? "No folder open"}
+          className=" bg-(--fill-2) py-1 rounded-lg ml-auto w-76 truncate px-2 text-center font-mono text-[11px] text-[var(--text-muted)] "
+          />
+        {/* <span className="min-w-0 flex-1 truncate px-2 text-center font-mono text-[11px] text-[var(--text-muted)]">
           {root ?? "No folder open"}
-        </span>
+        </span> */}
+
+        {!showTerminal && (
+          <button
+            type="button"
+            onClick={() => setShowTerminal(true)}
+            className="rounded  ml-auto p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--fill-2)] hover:text-[var(--text-primary)]"
+          >
+            <BiDockTop size={19} />
+          </button>
+        )}
+
+        {showTerminal && (
+          <button
+            type="button"
+            onClick={() => setShowTerminal(false)}
+            className="rounded ml-auto p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--fill-2)] hover:text-[var(--text-primary)]"
+          >
+            <BiDockBottom size={19} />
+          </button>
+        )}
 
         {/* <button
           type="button"
@@ -869,12 +897,12 @@ export default function IdeWindow() {
         {!sidebarCollapsed ? (
           <>
             <aside
-              className="flex shrink-0 flex-col overflow-hidden bg-[var(--bg-panel)] border rounded-lg border-(--fill-1) py-1 px-3"
+              className="flex shrink-0 flex-col overflow-hidden bg-(--fill-2) rounded-lg py-1 px-3"
               style={{ width: sidebarWidth, minWidth: 180, maxWidth: 600 }}
             >
               <div className="flex shrink-0 items-center gap-1 px-2 py-1.5" >
                 <span className="min-w-0 flex-1 truncate text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  {root ? basename(root) : "Explorer"}
+                  {root ? basename(root): "Explorer"}
                 </span>
                 <button
                   type="button"
@@ -1002,7 +1030,7 @@ export default function IdeWindow() {
 
             {/* Resize handle */}
             <div
-              className="w-px shrink-0 cursor-col-resize bg-(--border) transition-colors hover:bg-(--accent) active:bg-(--accent)"
+              className="w-px shrink-0 cursor-col-resize transition-colors active:bg-(--accent)"
               style={{ minWidth: 4 }}
               onMouseDown={(e) => {
                 e.preventDefault();
@@ -1022,7 +1050,7 @@ export default function IdeWindow() {
             />
           </>
         ) : (
-          <div className="flex w-12 shrink-0 flex-col items-center gap-2 bg-[var(--bg-panel)] py-2">
+          <div className="flex w-12 shrink-0 flex-col items-center gap-2 bg-(--fill-2) py-2 rounded-lg ">
             <button type = "button"
             onClick = {()=> void setShowTerminal(true)}
               className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
@@ -1102,7 +1130,7 @@ export default function IdeWindow() {
           )}
 
           {activePath && (
-            <div className="flex h-7 shrink-0 items-center gap-1 truncate border-b border-(--border) bg-[var(--bg-base)] px-3 font-mono text-[10.5px] text-[var(--text-muted)]">
+            <div className="flex h-7 shrink-0 items-center gap-1 truncate bg-[var(--bg-base)] px-3 font-mono text-[10.5px] text-[var(--text-muted)]">
               {root && activePath.startsWith(root) ? (
                 <>
                   <span className="truncate">{basename(root)}</span>
@@ -1127,7 +1155,7 @@ export default function IdeWindow() {
 
           {tabs.length === 0 && (
             <div className=" top-90 pointer-events-none absolute inset-x-0 flex justify-center">
-              <ScrambledText
+              {/* <ScrambledText
                 className="scrambled-text-demo"
                 effect="scramble"
                 radius={100}
@@ -1140,16 +1168,38 @@ export default function IdeWindow() {
                 intro
               >
                 Open folder/files
-              </ScrambledText>
+              </ScrambledText> */}
             </div>
           )}
 
+          {/* Terminal resize handle */}
+          {showTerminal && (
+            <div
+              className="h-px shrink-0 cursor-row-resize border-t border-(--fill-2) transition-colors active:bg-(--accent)"
+              style={{ minHeight: 4 }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const startY = e.clientY;
+                const startHeight = terminalHeight;
+                const onMove = (ev: MouseEvent) => {
+                  setTerminalHeight(Math.max(100, Math.min(500, startHeight - (ev.clientY - startY))));
+                };
+                const onUp = () => {
+                  window.removeEventListener("mousemove", onMove);
+                  window.removeEventListener("mouseup", onUp);
+                };
+                window.addEventListener("mousemove", onMove);
+                window.addEventListener("mouseup", onUp);
+              }}
+              aria-label="Resize terminal"
+            />
+          )}
           {/* Terminal panel */}
           <div
-            className="shrink-0 flex-col border-t border-(--border) bg-[#0f1014]"
+            className="shrink-0 flex-col rounded-lg bg-(--fill-2)"
             style={{ height: terminalHeight, display: showTerminal ? "flex" : "none" }}
           >
-            <div className="flex shrink-0 items-center justify-between border-b border-(--border) bg-[var(--bg-base)] px-2 py-1">
+            <div className="flex shrink-0 items-center justify-between bg-[var(--bg-base)] px-2 ">
               <span className="font-mono text-[11px] text-[var(--text-secondary)]">
                 Terminal{terminalCwd ? ` — ${terminalCwd}` : ""}
                 {!terminalRunning && root ? " · starting…" : ""}
@@ -1185,37 +1235,14 @@ export default function IdeWindow() {
             <div
               ref={terminalHostRef}
               onClick={() => xtermRef.current?.focus()}
-              className="min-h-0 flex-1 overflow-hidden px-1 py-1"
+              className="min-h-0 flex-1 overflow-hidden py-1 px-2 "
             />
           </div>
 
-          {/* Terminal resize handle */}
-          {showTerminal && (
-            <div
-              className="h-px shrink-0 cursor-row-resize bg-(--border) transition-colors hover:bg-(--accent) active:bg-(--accent)"
-              style={{ minHeight: 4 }}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const startY = e.clientY;
-                const startHeight = terminalHeight;
-                const onMove = (ev: MouseEvent) => {
-                  setTerminalHeight(Math.max(100, Math.min(500, startHeight - (ev.clientY - startY))));
-                };
-                const onUp = () => {
-                  window.removeEventListener("mousemove", onMove);
-                  window.removeEventListener("mouseup", onUp);
-                };
-                window.addEventListener("mousemove", onMove);
-                window.addEventListener("mouseup", onUp);
-              }}
-              aria-label="Resize terminal"
-            />
-          )}
         </main>
       </div>
-
       {/* Status bar */}
-      <footer className="flex h-6 shrink-0 items-center justify-between gap-3 bg-[var(--bg-panel)] px-3 font-mono text-[10.5px] text-[var(--text-muted)]">
+      <footer className="flex h-6 shrink-0 items-center justify-between gap-3 bg-(--accent) px-3 font-mono text-[10.5px] text-white">
         <span className="min-w-0 truncate">
           {activeTab ? `${activeTab.name}${activeTab.dirty ? " • unsaved" : ""}` : root ? basename(root) : ""}
         </span>

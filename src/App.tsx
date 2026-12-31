@@ -6,7 +6,9 @@
 // See LICENSE file in the project root for full license information.
 //cant guarantee that this codebase is free of bugs or security vulnerabilities. Use at your own risk. The author is not responsible for any damage or loss caused by the use of this codebase.
 //
-//       last modified : 10/10/26
+//       last modified : 12/31/26
+//inside the struct apps main chat interface, the folder selected on the top left corner is the folder the ide will always be set in on launch and while you can
+// change the folder path in the ide itself it always reverts back to the folder set inside the main chat interface every reload
 import { lazy, memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "./i18n";
@@ -4730,7 +4732,7 @@ const handleAnimationComplete = () => {
                 type="button"
                 onClick={() => void openDesktopWindow()}
                 title="Open the live view of the agents' virtual desktops in its own window"
-                className="flex shrink-0 items-center gap-1 rounded bg-(--fill-1) px-2 py-1 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+                className="flex shrink-0 items-center gap-1 rounded bg-(--fill-1) px-2 py-2 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               >
                 <IoDesktopOutline size={12} />
                 VNC
@@ -4739,9 +4741,8 @@ const handleAnimationComplete = () => {
                 type="button"
                 onClick={() => void openIdeWindow()}
                 title="Open the Monaco IDE in its own window (current project)"
-                className="flex shrink-0 items-center gap-1 rounded bg-(--fill-1) px-2 py-1 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+                className="flex shrink-0 items-center gap-1 rounded bg-(--fill-2) px-2 py-1 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               >
-                <IoCodeSlashOutline size={12} />
                 IDE
               </button>
               {activeEditorPath && (
