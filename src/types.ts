@@ -90,6 +90,12 @@ export interface MessageAttachment {
 export interface Message {
   role: "user" | "assistant" | "system" | "tool";
   content: string;
+  /** Internal id used to attach a turn's tool transcript to its user message. */
+  id?: string;
+  /** Hidden tool-call/result transcript for this turn. Replayed to the model
+   *  on later turns so it remembers what it already did, never rendered in the
+   *  chat UI, and stripped of images when persisted. */
+  toolTranscript?: Message[];
   /** Request id used to correlate prompts sent from the CODE-OSS chat bridge. */
   bridgeRequestId?: string;
   /** Assistant-native tool invocations (OpenAI/Anthropic/Ollama/Gemini). */

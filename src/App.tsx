@@ -124,6 +124,7 @@ import {
   stripToolCalls,
   toolCategory,
   TOOL_JSON_SCHEMAS,
+  normalizeToolArgs,
   validateToolArgs,
   hasTruncatedToolMarkup,
   toolTimeoutMs,
@@ -160,7 +161,7 @@ import {
   type UiSettings,
 } from "./uiSettings";
 import { getActiveLanguage, setActiveLanguage } from "./i18n";
-import { IoAlertSharp, /*IoBarChartOutline, IoBugOutline*/ IoCheckmark, IoCopyOutline, IoDesktopOutline, IoFolderOutline, /*IoSparkles*/ /*IoTerminal,*/ IoThumbsDownSharp, IoThumbsUpSharp, /*IoInformation*/ } from "react-icons/io5";
+import { IoAlertSharp, /*IoBarChartOutline, IoBugOutline*/ IoCheckmark, IoCodeSlashOutline, IoCopyOutline, IoDesktopOutline, IoFolderOutline, /*IoSparkles*/ /*IoTerminal,*/ IoThumbsDownSharp, IoThumbsUpSharp, /*IoInformation*/ } from "react-icons/io5";
 import { shortPath } from "./utils";
 import { providerFetch as platformFetch } from "./providerConnection";
 // import { IoStop } from "react-icons/io5";
@@ -233,7 +234,9 @@ function sanitizeHistory(msgs: Message[]): Message[] {
       last &&
       last.role === m.role &&
       !(last.toolCalls && last.toolCalls.length > 0) &&
-      !hasNativeCalls
+      !hasNativeCalls &&
+      !last.toolTranscript?.length &&
+      !m.toolTranscript?.length
     ) {
       last.content = `${last.content}
 ${m.content}`.trim();
@@ -245,6 +248,23 @@ ${m.content}`.trim();
       }
     } else {
       out.push({ ...m });
+    }
+  }
+  return out;
+}
+
+/** Expand each user turn's hidden tool transcript right after it, in the
+ *  exact order the model saw it (user → tool calls → tool results → answer). */
+function expandToolTranscripts(messages: Message[]): Message[] {
+  const out: Message[] = [];
+  for (const m of messages) {
+    const { toolTranscript, ...visible } = m;
+    out.push(visible);
+    if (toolTranscript?.length) {
+      for (const entry of toolTranscript) {
+        const { toolTranscript: _nested, ...rest } = entry;
+        out.push(rest);
+      }
     }
   }
   return out;
@@ -2323,6 +2343,25 @@ export default function App() {
     }
   };
 
+  /** Open the Monaco IDE in its own window, at the current project/file. */
+  const openIdeWindow = async () => {
+    try {
+      if (window.neoDesktop) {
+        await invoke("open_ide_window", {
+          folder: workspaceRoot ?? null,
+          file: activeEditorPath ?? null,
+        });
+      } else {
+        const q = new URLSearchParams({ window: "ide" });
+        if (workspaceRoot) q.set("folder", workspaceRoot);
+        if (activeEditorPath) q.set("file", activeEditorPath);
+        window.open(`${window.location.pathname}?${q}`, "_blank", "noopener,noreferrer");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   /** Approve a pending destructive tool call. `scope` = "session" remembers
    *  the grant for this tool until the app closes. */
   const handleApproveTool = (id: string, scope: "once" | "session" = "once") => {
@@ -3176,10 +3215,12 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
     }
 
     // Optimistically render the user message and a streaming assistant bubble.
+    const turnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     setMessages((prev) => [
       ...prev,
       {
         role: "user",
+        id: turnId,
         content: trimmed,
         // Kept out of the bubble, replayed to the provider on later turns.
         context: hiddenContext || undefined,
@@ -3203,7 +3244,7 @@ Tool allowance: No Tools Allowed. Do not attempt to use tools or claim to have u
     // along as hidden context: the provider sees them, but the user bubble
     // keeps only the prompt (+ a compact 📎 marker) instead of a wall of text.
     const modelInput = hiddenContext ? `${trimmed}\n\n${hiddenContext}` : trimmed;
-    const historyWithContext = sanitizeHistory(messages).map((m) =>
+    const historyWithContext = expandToolTranscripts(sanitizeHistory(messages)).map((m) =>
       m.context ? { ...m, content: `${m.content}\n\n${m.context}` } : m,
     );
     const agentHistory: Message[] = [
@@ -3399,6 +3440,31 @@ MCP call rules:
     invalidateStreamingRun();
     const runId = streamRunRef.current;
 
+    // Hidden transcript of this turn's tool calls/results. Attached to the
+    // user message so later turns (and follow-ups after a stop/error) replay
+    // what already happened — without it the model re-runs every tool from
+    // scratch because it never saw its previous calls or their results.
+    const turnTranscript: Message[] = [];
+    const stripTranscriptImages = (m: Message): Message => ({
+      ...m,
+      images: undefined,
+      ...(m.toolTranscript?.length
+        ? { toolTranscript: m.toolTranscript.map(stripTranscriptImages) }
+        : {}),
+    });
+    const persistTurnTranscript = () => {
+      if (runId !== streamRunRef.current) return;
+      const snapshot = turnTranscript.map(stripTranscriptImages);
+      if (!mountedRef.current) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === turnId
+            ? { ...m, toolTranscript: snapshot.length > 0 ? snapshot : undefined }
+            : m,
+        ),
+      );
+    };
+
     const abortCtrl = new AbortController();
     streamControllerRef.current = abortCtrl;
 
@@ -3411,8 +3477,8 @@ MCP call rules:
       let nudgeCount = 0;
       let failStreak = 0;
       let dryRounds = 0;
+      let duplicateRounds = 0;
       let lastFailSig = "";
-      let lastToolCallSig = "";
       // Cumulative failures per tool NAME (across rounds). Catches models
       // that keep failing with *different* arguments (e.g. guessing news
       // site URLs one after another), which the identical-signature guard
@@ -3432,10 +3498,26 @@ MCP call rules:
       let checkpointsUsed = 0;
       let lastCheckpointSuccesses = 0;
       let totalRounds = 0;
-      // Per-turn cache of read-only tool results. Weak models frequently
-      // re-emit identical read calls in later rounds; serving them from cache
-      // skips redundant filesystem work. Cleared whenever a mutating tool runs.
-      const readOnlyCache = new Map<string, { ok: boolean; output: string; data?: unknown }>();
+      // Per-turn cache of tool results keyed by exact call. Weak models
+      // re-emit identical calls in later rounds; serving the cached result
+      // (with an explicit "already done, do not repeat" note) stops repeat
+      // loops instead of re-executing or aborting the whole turn. Any
+      // state-changing call clears the cache so later reads stay fresh.
+      const toolResultCache = new Map<
+        string,
+        { ok: boolean; output: string; data?: unknown; images?: string[] }
+      >();
+      const callMutatesState = (name: string): boolean => {
+        if (isDestructive(name)) return true;
+        if (name.startsWith("mcp_")) return mcpTools.get(name)?.readOnly !== true;
+        return false;
+      };
+      const duplicateResult = (
+        cached: { ok: boolean; output: string; data?: unknown; images?: string[] },
+      ) => ({
+        ...cached,
+        output: `${cached.output}\n\n[Note: this exact tool call already ran earlier this turn and its result is shown above. It was NOT run again. Do not repeat it — use the result and continue with the next step or answer.]`,
+      });
 
       while (!abortCtrl.signal.aborted) {
         // Keep the provider conversation inside the model's context window:
@@ -3473,7 +3555,7 @@ MCP call rules:
         const raw = round.text;
         if (raw.trim().length > 0 || round.nativeCalls.length > 0) sawRawOutput = true;
 
-        agentHistory.push({
+        const assistantEntry: Message = {
           role: "assistant",
           content: raw,
           ...(round.nativeCalls.length > 0
@@ -3486,7 +3568,8 @@ MCP call rules:
                 })),
               }
             : {}),
-        });
+        };
+        agentHistory.push(assistantEntry);
 
         const calls: { call: ToolCall; native: boolean; key: string }[] = [];
         const seenKeys = new Set<string>();
@@ -3500,15 +3583,9 @@ MCP call rules:
           seenKeys.add(key);
           calls.push({ call, native, key });
         }
-
-        const toolCallSig = calls.map(({ key }) => key).sort().join("|");
-        if (toolCallSig && toolCallSig === lastToolCallSig) {
-          setError(
-            "Stopped because the model repeated the same tool calls instead of using their results. Try again or switch models."
-          );
-          break;
+        if (calls.length > 0) {
+          turnTranscript.push(stripTranscriptImages(assistantEntry));
         }
-        lastToolCallSig = toolCallSig;
 
         // If the model produced no tool calls, we're done.
         if (calls.length === 0) {
@@ -3599,7 +3676,7 @@ MCP call rules:
           string,
           { ok: boolean; output: string; data?: unknown; images?: string[] }
         >();
-        const cacheHitKeys = new Set<string>();
+        const duplicateKeys = new Set<string>();
 
         const toolPermissions = settings.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS;
         const isAllowedByToolAllowance = (name: string): boolean => {
@@ -3664,10 +3741,9 @@ MCP call rules:
             };
           }
           // Weak local models frequently emit tool calls with EMPTY arguments
-          // (e.g. web_search with no query). Rescue the common cases by
-          // falling back to the user's own message, so one malformed call
-          // doesn't send the model into a retry loop.
-          const args = { ...call.arguments };
+          // (e.g. web_search with no query) or wrong field names (contents vs
+          // content). Rescue the common cases before validation.
+          const args = normalizeToolArgs(call.name, { ...call.arguments });
           if (call.name === "web_search" && !String(args.query ?? "").trim()) {
             args.query = trimmed;
           } else if (call.name === "search_files" && !String(args.pattern ?? "").trim()) {
@@ -3858,25 +3934,30 @@ MCP call rules:
         });
         if (readOnly.length > 0) {
           readOnly.forEach(({ key }) => {
-            if (readOnlyCache.has(key)) return; // cached — no spinner needed
+            if (toolResultCache.has(key)) return; // cached — no spinner needed
             const id = activityIds.get(key);
             if (id) patchActivity(id, { status: "running" });
           });
           await Promise.all(
             readOnly.map(async ({ call, key }) => {
-              const cached = readOnlyCache.get(key);
-              if (cached) cacheHitKeys.add(key);
-              const result = cached ?? (await runToolCall(call));
-              if (!cached) readOnlyCache.set(key, result);
+              const cached = toolResultCache.get(key);
+              let result: { ok: boolean; output: string; data?: unknown; images?: string[] };
+              if (cached) {
+                duplicateKeys.add(key);
+                result = duplicateResult(cached);
+              } else {
+                result = await runToolCall(call);
+                toolResultCache.set(key, result);
+                ranTools++;
+              }
               resultsByKey.set(key, result);
-              ranTools++;
               const id = activityIds.get(key);
               if (id) {
                 patchActivity(
                   id,
                   result.ok
-                    ? { status: "done", output: result.output, data: result.data }
-                    : { status: "error", error: result.output }
+                    ? { status: "done", output: result.output.slice(0, 4000), data: result.data }
+                    : { status: "error", error: result.output.slice(0, 2000) }
                 );
               }
             })
@@ -3896,6 +3977,19 @@ MCP call rules:
           if (abortCtrl.signal.aborted) {
             patchActivity(id, { status: "denied", error: "Aborted by user." });
             resultsByKey.set(key, { ok: false, output: "Aborted by user." });
+            continue;
+          }
+          const cachedCall = toolResultCache.get(key);
+          if (cachedCall) {
+            duplicateKeys.add(key);
+            const result = duplicateResult(cachedCall);
+            resultsByKey.set(key, result);
+            patchActivity(
+              id,
+              result.ok
+                ? { status: "done", output: result.output.slice(0, 4000), data: result.data }
+                : { status: "error", error: result.output.slice(0, 2000) }
+            );
             continue;
           }
           let approved =
@@ -3924,7 +4018,9 @@ MCP call rules:
           }
           const startedAt = Date.now();
           patchActivity(id, { status: "running", startedAt });
+          if (callMutatesState(call.name)) toolResultCache.clear();
           const result = await runToolCall(call);
+          toolResultCache.set(key, result);
           resultsByKey.set(key, result);
           if (result.ok) ranTools++;
           patchActivity(
@@ -3959,6 +4055,23 @@ MCP call rules:
           if (abortCtrl.signal.aborted) {
             patchActivity(id, { status: "denied", error: "Aborted by user." });
             resultsByKey.set(key, { ok: false, output: "Aborted by user." });
+            continue;
+          }
+
+          // Identical mutation already ran this turn and nothing has changed
+          // since: serve the cached result instead of re-running it (and
+          // without asking for approval again). Steer the model onward.
+          const cachedCall = toolResultCache.get(key);
+          if (cachedCall) {
+            duplicateKeys.add(key);
+            const result = duplicateResult(cachedCall);
+            resultsByKey.set(key, result);
+            patchActivity(
+              id,
+              result.ok
+                ? { status: "done", output: result.output.slice(0, 4000), data: result.data }
+                : { status: "error", error: result.output.slice(0, 2000) }
+            );
             continue;
           }
 
@@ -4003,9 +4116,10 @@ MCP call rules:
 
           const startedAt = Date.now();
           patchActivity(id, { status: "running", startedAt });
-          // A mutation invalidates every cached read-only result.
-          readOnlyCache.clear();
+          // A mutation invalidates every cached result from before it.
+          toolResultCache.clear();
           const result = await runToolCall(call);
+          toolResultCache.set(key, result);
           resultsByKey.set(key, result);
           if (result.ok) ranTools++;
           patchActivity(
@@ -4042,19 +4156,29 @@ MCP call rules:
         }
 
 
-        // Runaway guard: identical failing calls across consecutive rounds.
-        // A round with ANY success proves progress — reset the streak.
-        const anySuccess = calls.some(({ key }) => resultsByKey.get(key)?.ok === true);
+        // Only fresh executions count as progress/failures — cached duplicate
+        // calls are neither (otherwise repeats would trip the failure guards
+        // and stop a perfectly healthy turn).
+        const anySuccess = calls.some(
+          ({ key }) => !duplicateKeys.has(key) && resultsByKey.get(key)?.ok === true,
+        );
         const failSig = calls
-          .filter(({ key }) => resultsByKey.get(key)?.ok === false)
+          .filter(({ key }) => !duplicateKeys.has(key) && resultsByKey.get(key)?.ok === false)
           .map(({ call }) => `${call.name}:${JSON.stringify(call.arguments)}`)
           .sort()
           .join("|");
         if (failSig && failSig === lastFailSig && !anySuccess) {
           failStreak++;
           if (failStreak >= 4) {
-            setError(t("app.repeatedToolFailure"));
-            break;
+            // Instead of killing the turn, steer the model toward a different
+            // approach (and keep the cached failures so repeats stay cheap).
+            agentHistory.push({
+              role: "user",
+              content:
+                "These exact tool calls failed the same way several times in a row. Their error results are above. Do not repeat them unchanged — change the arguments, use a different tool, or explain the blocker and answer with what you have.",
+            });
+            lastFailSig = "";
+            failStreak = 0;
           }
         } else {
           lastFailSig = failSig;
@@ -4067,6 +4191,7 @@ MCP call rules:
         // stop only if the model keeps hammering benched tools, or nothing
         // succeeds despite many failures.
         for (const [key, r] of resultsByKey) {
+          if (duplicateKeys.has(key)) continue;
           const tool = key.slice(0, key.indexOf(":"));
           if (r.ok) {
             totalSuccesses++;
@@ -4087,18 +4212,49 @@ MCP call rules:
             ].join(", ")}. Do NOT call them again — use other tools, or summarize what you know and answer directly.`,
           });
         }
-        // Dry-round guard: three consecutive tool rounds with zero successes
-        // means the approach is stuck — stop instead of burning more rounds.
-        if (calls.length > 0 && !anySuccess) {
-          dryRounds++;
-          if (dryRounds >= 3) {
+        // Repeated-call handling: the model re-emitted calls whose results
+        // are already in context. Serving them from cache keeps the turn
+        // alive; explicitly steer the model to move on instead of erroring.
+        const allDuplicates =
+          calls.length > 0 && calls.every(({ key }) => duplicateKeys.has(key));
+        if (allDuplicates) {
+          duplicateRounds++;
+          dryRounds = 0;
+          if (duplicateRounds >= 3) {
+            agentHistory.push({
+              role: "user",
+              content:
+                "Those exact tool calls were already executed earlier in this turn — their results are in the conversation above (including the cached results just returned). Do not call them again. Use those results to take the next step, or give your final answer now.",
+            });
+          }
+          if (duplicateRounds >= 8) {
             setError(
-              "Stopped after 3 tool rounds with no successful results — the current approach isn't working. Try rephrasing the task or check the target system."
+              "The model kept repeating tool calls that had already completed even after being given their results. Stopped to avoid an endless loop — try a different model or rephrase the task."
             );
             break;
           }
         } else {
-          dryRounds = 0;
+          duplicateRounds = 0;
+          // Dry-round guard: consecutive tool rounds with zero fresh successes
+          // mean the approach is stuck — steer first, stop only if it persists.
+          if (calls.length > 0 && !anySuccess) {
+            dryRounds++;
+            if (dryRounds === 3) {
+              agentHistory.push({
+                role: "user",
+                content:
+                  "The last three tool rounds made no progress. Re-read the actual error results above, do not retry the same calls, and either change approach or explain what is blocking you.",
+              });
+            }
+            if (dryRounds >= 6) {
+              setError(
+                "Stopped after several tool rounds with no successful results — the current approach isn't working. Try rephrasing the task or check the target system."
+              );
+              break;
+            }
+          } else {
+            dryRounds = 0;
+          }
         }
         if (
           bannedToolCalls >= BANNED_TOOL_CALL_LIMIT ||
@@ -4114,27 +4270,26 @@ MCP call rules:
 
         // Route results back in the original call order.
         const nativeResults: Message[] = [];
+        const roundResultMessages: Message[] = [];
         const resultBlocks: string[] = [];
         const resultImages: string[] = [];
         for (const { call, native, key } of calls) {
           const result = resultsByKey.get(key);
           if (!result) continue;
           // Truncate large outputs before they enter the model's context.
-          // Cache hits already returned their full output in an earlier
-          // round this turn — don't resend it at full size again.
-          const output = cacheHitKeys.has(key)
-            ? "[cached — identical result already returned earlier this turn]"
-            : truncateToolOutput(result.output);
+          const output = truncateToolOutput(result.output);
           const images = result.images?.length ? result.images : undefined;
           if (images) resultImages.push(...images);
           if (native) {
-            nativeResults.push({
+            const toolMessage: Message = {
               role: "tool",
               content: output,
               toolCallId: call.id,
               toolName: call.name,
               ...(images ? { images } : {}),
-            });
+            };
+            nativeResults.push(toolMessage);
+            roundResultMessages.push(toolMessage);
           } else {
             resultBlocks.push(formatToolResult({ ...result, output }));
           }
@@ -4145,12 +4300,20 @@ MCP call rules:
           agentHistory.push(...nativeResults);
         }
         if (resultBlocks.length > 0) {
-          agentHistory.push({
+          const resultMessage: Message = {
             role: "user",
             content: resultBlocks.join(NL + NL),
             ...(resultImages.length ? { images: resultImages } : {}),
-          });
+          };
+          agentHistory.push(resultMessage);
+          roundResultMessages.push(resultMessage);
         }
+        // Persist this round's call/result exchange under the user message so
+        // the next turn (even after a stop/error) has it in full context.
+        for (const message of roundResultMessages) {
+          turnTranscript.push(stripTranscriptImages(message));
+        }
+        persistTurnTranscript();
       }
 
       // Commit whatever visible text accumulated across all rounds. Flush the
@@ -4571,6 +4734,15 @@ const handleAnimationComplete = () => {
               >
                 <IoDesktopOutline size={12} />
                 VNC
+              </button>
+              <button
+                type="button"
+                onClick={() => void openIdeWindow()}
+                title="Open the Monaco IDE in its own window (current project)"
+                className="flex shrink-0 items-center gap-1 rounded bg-(--fill-1) px-2 py-1 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+              >
+                <IoCodeSlashOutline size={12} />
+                IDE
               </button>
               {activeEditorPath && (
                 <div className="flex items-center gap-1 rounded border border-(--border) bg-(--fill-1) px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
@@ -5350,6 +5522,12 @@ const handleAnimationComplete = () => {
               label: "Live desktop viewer",
               category: "View",
               action: () => void openDesktopWindow(),
+            },
+            {
+              id: "open-ide",
+              label: "IDE (Monaco)",
+              category: "View",
+              action: () => void openIdeWindow(),
             },
             {
               id: "open-ai-settings",

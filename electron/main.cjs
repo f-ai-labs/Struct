@@ -214,6 +214,7 @@ const APP_PROTOCOL = 'agenticcoder'
 let mainWindow
 let freeLLMAPIWindow
 let desktopWindow
+let ideWindow
 const browserPreviewViews = new Map()
 let deepLinkReady = false
 const pendingDeepLinks = []
@@ -354,6 +355,46 @@ async function openDesktopWindow(display) {
     await desktopWindow.loadFile(join(__dirname, '..', 'dist', 'index.html'), {
       query: { window: 'desktop' },
     })
+  }
+  return true
+}
+
+/** Open (or focus) the standalone Monaco IDE window, optionally at a folder/file. */
+async function openIdeWindow(payload) {
+  const sendOpen = () => {
+    if (ideWindow && !ideWindow.isDestroyed()) {
+      ideWindow.webContents.send('neo:event', { event: 'ide:open', payload: payload || {} })
+    }
+  }
+  if (ideWindow && !ideWindow.isDestroyed()) {
+    if (ideWindow.isMinimized()) ideWindow.restore()
+    ideWindow.show()
+    ideWindow.focus()
+    sendOpen()
+    return true
+  }
+  ideWindow = new BrowserWindow({
+    width: 1280, height: 840, minWidth: 760, minHeight: 480, show: false,
+    frame: true, autoHideMenuBar: true, backgroundColor: '#1f1f1f', title: 'Struct IDE',
+    webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
+  })
+  ideWindow.once('ready-to-show', () => { if (ideWindow) ideWindow.show() })
+  ideWindow.on('closed', () => { ideWindow = undefined })
+  ideWindow.webContents.once('did-finish-load', sendOpen)
+  ideWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openExternal(url).catch((e) => console.error('[electron] openExternal:', e))
+    return { action: 'deny' }
+  })
+  const query = { window: 'ide' }
+  if (payload && payload.folder) query.folder = String(payload.folder)
+  if (payload && payload.file) query.file = String(payload.file)
+  const devUrl = process.env.NEO_DEV_SERVER_URL
+  if (devUrl) {
+    const url = new URL(devUrl)
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
+    await ideWindow.loadURL(url.toString())
+  } else {
+    await ideWindow.loadFile(join(__dirname, '..', 'dist', 'index.html'), { query })
   }
   return true
 }
@@ -596,14 +637,55 @@ function defShell() {
 }
 const terms = new Map()
 let nextTermId = 0
+/* Pipe-based shell used only when the native node-pty binary cannot load.
+ * On POSIX we wrap the shell in util-linux `script` so it still gets a real
+ * PTY (line editing, colours, interactive prompts); Windows falls back to a
+ * plain shell pipe. Exposes the same small surface the pty process does. */
+function makeFallbackTerm(cwd, cols, rows) {
+  const shell = defShell()
+  let bin = shell
+  let args = []
+  if (process.platform !== 'win32') {
+    const scriptPath = ['/usr/bin/script', '/bin/script'].find((p) => { try { return existsSync(p) } catch { return false } })
+    if (scriptPath) { bin = scriptPath; args = ['-qfec', shell, '/dev/null'] }
+  }
+  const child = spawn(bin, args, {
+    cwd,
+    env: { ...process.env, TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  let exited = false
+  return {
+    write(data) { try { if (child.stdin.writable) child.stdin.write(data) } catch {} },
+    resize() { /* no PTY ioctl in fallback mode */ },
+    kill() { try { child.kill() } catch {} },
+    onData(cb) {
+      child.stdout.on('data', (chunk) => cb(chunk.toString('utf8')))
+      child.stderr.on('data', (chunk) => cb(chunk.toString('utf8')))
+    },
+    onExit(cb) {
+      const done = (code) => { if (exited) return; exited = true; cb({ exitCode: typeof code === 'number' ? code : null }) }
+      child.on('exit', (code) => done(code))
+      child.on('error', () => done(1))
+    },
+  }
+}
 function termCreate(a) {
   const o = a || {}
   const id = nextTermId++
-  const proc = pty().spawn(defShell(), [], {
-    name: 'xterm-256color', cols: 80, rows: 24,
-    cwd: typeof o.cwd === 'string' && o.cwd ? o.cwd : require('node:os').homedir(),
-    env: process.env,
-  })
+  const cols = Math.max(20, Math.min(400, Number(o.cols) || 80))
+  const rows = Math.max(5, Math.min(200, Number(o.rows) || 24))
+  const cwd = typeof o.cwd === 'string' && o.cwd ? o.cwd : require('node:os').homedir()
+  let proc
+  try {
+    proc = pty().spawn(defShell(), [], {
+      name: 'xterm-256color', cols, rows, cwd, env: process.env,
+    })
+  } catch (e) {
+    console.warn('[terminal] node-pty unavailable, using fallback shell:', e && e.message ? e.message : e)
+    proc = makeFallbackTerm(cwd, cols, rows)
+  }
   terms.set(id, proc)
   proc.onData((d) => emitToRenderer('neo:terminal-data', { id, data: String(d) }))
   proc.onExit((info) => { terms.delete(id); emitToRenderer('neo:terminal-exit', { id, exitCode: info ? info.exitCode : null }) })
@@ -2071,6 +2153,7 @@ async function invokeB(cmd, a) {
     return computerUse.invoke(cmd, a)
   }
   if (cmd === 'open_desktop_window') return openDesktopWindow(a && a.id)
+  if (cmd === 'open_ide_window') return openIdeWindow(a || {})
   if (cmd === 'vnc_start') return vnc.start(a)
   if (cmd === 'vnc_stop') return vnc.stop(a)
   throw new Error('Electron native command is not implemented: ' + cmd)
@@ -2296,6 +2379,8 @@ if (gotLock) {
     try { computerUse.shutdown() } catch {}
     try { vnc.shutdown() } catch {}
     try { remoteServer?.close() } catch {}
+    try { if (ideWindow && !ideWindow.isDestroyed()) ideWindow.close() } catch {}
+    try { if (desktopWindow && !desktopWindow.isDestroyed()) desktopWindow.close() } catch {}
     freellmapi.stop()
   })
 }

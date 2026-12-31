@@ -4,6 +4,7 @@
  */
 
 import { invoke } from "./native";
+// import { invalidateProjectMap } from "./projectIndex";
 import type { ToolCategoryId } from "./types";
 import { gmailRead, gmailSearch, gmailSend } from "./gmail";
 import {
@@ -476,7 +477,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
     parameters: { type: "object", properties: { path: pathProp }, required: ["path"] },
   },
   search_files: {
-    description: "Recursively search for pattern in file paths, or file contents when content=true.",
+    description: "Recursively search for pattern in file paths, or file contents when content=true. Prefer a specific pattern and do not repeat identical searches — use the results you already have.",
     parameters: {
       type: "object",
       properties: {
@@ -633,7 +634,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
   },
   computer_drag: {
     description:
-      "Press the real mouse at (x1,y1), drag to (x2,y2) and release. Useful for sliders, selecting text, moving windows and drag-and-drop. Asks for approval. Screenshot afterwards to verify the result.",
+      "Press the real mouse at (x1,y1), drag to (x2,y2) and release. Useful for sliders, selecting text, moving windows and drag-and-drop. Asks for approval. Screenshot afterwards to verify the result. try to use screenshots if you can and dont blindly guess where to click",
     parameters: {
       type: "object",
       properties: {
@@ -929,7 +930,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
   },
   higgsfield_generate_image: {
     description:
-      "Generate an image with Higgsfield (Soul model) and save it into the workspace. Requires Higgsfield connected in the PlugIns panel with a funded API balance. Each generation costs money (per-image billing) and asks for approval. Returns the saved file path and shows you the image.",
+      "Generate an image with a compatible higgsfield image model and save it into the workspace. Requires Higgsfield connected in the PlugIns panel with a funded API balance. Each generation costs money (per-image billing) and asks for approval. Returns the saved file path and shows you the image.",
     parameters: {
       type: "object",
       properties: {
@@ -1363,12 +1364,12 @@ export function agenticSystemPrompt(
 
   let mcp = "";
   if (mcpTools && mcpTools.length > 0) {
-    mcp = "\\n\\n## DYNAMIC MCP MODULES\\n" + 
-          "The following external tools are available via MCP. Call them as `mcp_<server>_<tool>`:\\n" +
-          mcpTools.map(t => `- \`${t.server}_${t.tool}\`: ${t.description}${t.signature ? `\n  ${t.signature}` : ""}`).join("\\n");
+    mcp = "\n\n## DYNAMIC MCP MODULES\n" +
+          "The following external tools are available via MCP. Call them as `mcp_<server>_<tool>`:\n" +
+          mcpTools.map(t => `- \`${t.server}_${t.tool}\`: ${t.description}${t.signature ? `\n  ${t.signature}` : ""}`).join("\n");
   }
 
-  return `${nativeTools ? agenticPromptForNativeTools() : AGENTIC_PROMPT}\\n\\n${ws}${ed}${mcp}`;
+  return `${nativeTools ? agenticPromptForNativeTools() : AGENTIC_PROMPT}\n\n${ws}${ed}${mcp}`;
 }
 
 /** True when running inside the Electron desktop shell (native bridge present). */
@@ -1840,6 +1841,50 @@ async function executeToolUncached(
       "If the task truly requires pointing at something visual, tell the user this model is text-only and a vision model is needed.",
   };
 
+  /* ── Post-condition verification helpers for file mutations ─────────── */
+  const byteLength = (text: string): number => {
+    try {
+      return new TextEncoder().encode(text).length;
+    } catch {
+      return text.length;
+    }
+  };
+  const readDiskStat = async (path: string) => {
+    try {
+      const st = await invoke<{
+        path?: string;
+        isDir: boolean;
+        size: number | null;
+        modified: number | null;
+      }>("fs_stat", { path });
+      return { st, error: null as string | null };
+    } catch (error) {
+      return { st: null, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const verifyFileWritten = async (path: string, content: string): Promise<string | null> => {
+    const { st, error } = await readDiskStat(path);
+    if (!st) return `Verification failed: ${path} is not readable after writing (${error ?? "stat failed"}).`;
+    if (st.isDir) return `Verification failed: ${path} is a directory, not a file.`;
+    const expected = byteLength(content);
+    if (typeof st.size === "number" && st.size !== expected) {
+      return `Verification failed: ${path} is ${st.size} bytes on disk but ${expected} bytes were written.`;
+    }
+    return null;
+  };
+  const verifyExists = async (path: string, expectDir: boolean): Promise<string | null> => {
+    const { st, error } = await readDiskStat(path);
+    if (!st) return `Verification failed: ${path} does not exist after the operation (${error ?? "stat failed"}).`;
+    if (st.isDir !== expectDir) {
+      return `Verification failed: ${path} is a ${st.isDir ? "directory" : "file"}, expected a ${expectDir ? "directory" : "file"}.`;
+    }
+    return null;
+  };
+  const verifyRemoved = async (path: string, label: string): Promise<string | null> => {
+    const { st } = await readDiskStat(path);
+    return st ? `Verification failed: ${label} ${path} still exists after deletion.` : null;
+  };
+
   /* ── Shared helpers for the media tools ──────────────────────────────── */
   const isWindowsShell =
     typeof window !== "undefined" && window.neoDesktop?.platform === "win32";
@@ -2061,49 +2106,91 @@ async function executeToolUncached(
             content.slice(content.length - tail),
         };
       }
-      case "read_file_range":
+      case "read_file_range": {
+        const target = String(args.path ?? "");
+        const content = await invoke<string>("fs_read_file", { path: target });
+        const range = sliceLineRange(content, Number(args.start_line ?? 1), Number(args.end_line ?? 0));
+        if (!range.ok) {
+          return {
+            ok: false,
+            output: `${range.error} (${target}) Read the file with read_file(path="${target}") if unsure of its length.`,
+            data: { path: target, totalLines: range.total },
+          };
+        }
         return {
           ok: true,
-          output: await invoke<string>("fs_read_file_range", {
-            path: String(args.path ?? ""),
-            startLine: Number(args.start_line ?? 1),
-            endLine: Number(args.end_line ?? 0),
-          }),
-        };
-      case "write_file":
-        await invoke("fs_write_file", {
-          path: String(args.path ?? ""),
-          content: String(args.content ?? ""),
-        });
-        return { ok: true, output: `Wrote ${String(args.path)} (${String(args.content ?? "").length} chars).` };
-      case "append_file":
-        await invoke("fs_append_file", {
-          path: String(args.path ?? ""),
-          content: String(args.content ?? ""),
-        });
-        return { ok: true, output: `Appended ${String(args.content ?? "").length} chars to ${String(args.path)}.` };
-      case "replace_in_file": {
-        const replaceAll = args.all === true;
-        await invoke("fs_replace_in_file", {
-          path: String(args.path ?? ""),
-          search: String(args.search ?? ""),
-          replace: String(args.replace ?? ""),
-          all: replaceAll,
-        });
-        return {
-          ok: true,
-          output: `Replaced ${replaceAll ? "all occurrences" : "first occurrence"} in ${String(args.path)}.`,
+          output: range.output,
+          data: { path: target, startLine: range.start, endLine: range.end, totalLines: range.total },
         };
       }
-      case "delete_file":
-        await invoke("fs_delete_file", { path: String(args.path ?? "") });
-        return { ok: true, output: `Deleted file ${String(args.path)}.` };
-      case "copy_file":
-        await invoke("fs_copy_file", {
-          path: String(args.path ?? ""),
-          newPath: String(args.new_path ?? ""),
-        });
-        return { ok: true, output: `Copied ${String(args.path)} → ${String(args.new_path)}.` };
+      case "write_file": {
+        const target = String(args.path ?? "");
+        const content = String(args.content ?? "");
+        await invoke("fs_write_file", { path: target, content });
+        const verifyError = await verifyFileWritten(target, content);
+        if (verifyError) return { ok: false, output: verifyError };
+        return {
+          ok: true,
+          output: `Wrote ${target} (${content.length} chars, ${byteLength(content)} bytes) — verified on disk.`,
+        };
+      }
+      case "append_file": {
+        const target = String(args.path ?? "");
+        const content = String(args.content ?? "");
+        await invoke("fs_append_file", { path: target, content });
+        const { st, error } = await readDiskStat(target);
+        if (!st) {
+          return { ok: false, output: `Verification failed: ${target} is not readable after appending (${error ?? "stat failed"}).` };
+        }
+        if (st.isDir) return { ok: false, output: `Verification failed: ${target} is a directory, not a file.` };
+        if (content.length > 0 && st.size === 0) {
+          return { ok: false, output: `Verification failed: ${target} is still empty after appending ${content.length} chars.` };
+        }
+        return {
+          ok: true,
+          output: `Appended ${content.length} chars to ${target} — verified on disk (${st.size ?? "?"} bytes).`,
+        };
+      }
+      case "replace_in_file": {
+        const target = String(args.path ?? "");
+        const search = String(args.search ?? "");
+        const replacement = String(args.replace ?? "");
+        const replaceAll = args.all === true;
+        const before = await invoke<string>("fs_read_file", { path: target });
+        const first = before.indexOf(search);
+        if (first < 0) {
+          return {
+            ok: false,
+            output: `Search text not found in ${target}. Nothing was changed. Read the target lines and pass the exact current text (including indentation/whitespace), or use edit_file_lines with line numbers.`,
+          };
+        }
+        const occurrences = before.split(search).length - 1;
+        const after = replaceAll
+          ? before.split(search).join(replacement)
+          : before.slice(0, first) + replacement + before.slice(first + search.length);
+        await invoke("fs_write_file", { path: target, content: after });
+        const verifyError = await verifyFileWritten(target, after);
+        if (verifyError) return { ok: false, output: verifyError };
+        return {
+          ok: true,
+          output: `Replaced ${replaceAll ? `${occurrences} occurrence(s)` : "first occurrence"} in ${target} — verified on disk.`,
+        };
+      }
+      case "delete_file": {
+        const target = String(args.path ?? "");
+        await invoke("fs_delete_file", { path: target });
+        const verifyError = await verifyRemoved(target, "file");
+        if (verifyError) return { ok: false, output: verifyError };
+        return { ok: true, output: `Deleted file ${target} — verified removed.` };
+      }
+      case "copy_file": {
+        const target = String(args.path ?? "");
+        const newPath = String(args.new_path ?? "");
+        await invoke("fs_copy_file", { path: target, newPath });
+        const verifyError = await verifyExists(newPath, false);
+        if (verifyError) return { ok: false, output: verifyError };
+        return { ok: true, output: `Copied ${target} → ${newPath} — verified on disk.` };
+      }
       case "file_info": {
         const stat = await invoke<{
           path: string;
@@ -2120,17 +2207,41 @@ async function executeToolUncached(
         return { ok: true, output: lines.join("\n"), data: stat };
       }
       case "edit_file_lines": {
+        const target = String(args.path ?? "");
+        const content = String(args.content ?? "");
+        const before = await invoke<string>("fs_read_file", { path: target });
+        const lines = before.split("\n");
+        const total = lines.length;
         const startL = Number(args.start_line ?? 1);
-        const endL = Number(args.end_line ?? 0);
-        await invoke("fs_write_file_range", {
-          path: String(args.path ?? ""),
-          startLine: startL,
-          endLine: endL,
-          content: String(args.content ?? ""),
-        });
+        const endRaw = Number(args.end_line ?? 0);
+        if (!Number.isInteger(startL) || startL < 1) {
+          return { ok: false, output: `start_line must be a positive integer (got ${String(args.start_line)}).` };
+        }
+        if (!Number.isInteger(endRaw) || endRaw < 0) {
+          return { ok: false, output: `end_line must be 0 (EOF) or a positive integer (got ${String(args.end_line)}).` };
+        }
+        if (endRaw > 0 && endRaw < startL) {
+          return { ok: false, output: `end_line (${endRaw}) must be >= start_line (${startL}).` };
+        }
+        if (startL > total) {
+          return {
+            ok: false,
+            output: `Cannot edit starting at line ${startL}: ${target} has only ${total} line(s). Use start_line between 1 and ${total}, or write_file/append_file to add content.`,
+          };
+        }
+        const endL = endRaw === 0 ? total : Math.min(endRaw, total);
+        const clampNote = endRaw > total ? ` (requested end_line ${endRaw} clamped to EOF ${total})` : "";
+        const nextLines = lines
+          .slice(0, startL - 1)
+          .concat(content.split("\n"))
+          .concat(lines.slice(endL));
+        const after = nextLines.join("\n");
+        await invoke("fs_write_file", { path: target, content: after });
+        const verifyError = await verifyFileWritten(target, after);
+        if (verifyError) return { ok: false, output: verifyError };
         return {
           ok: true,
-          output: `Replaced lines ${startL}-${endL === 0 ? "EOF" : endL} in ${String(args.path)}.`,
+          output: `Replaced lines ${startL}-${endL} of ${total} in ${target}${clampNote} — verified on disk (${nextLines.length} lines).`,
         };
       }
       case "git_status":
@@ -2227,12 +2338,20 @@ async function executeToolUncached(
         ];
         return { ok: true, output: lines.join("\n") };
       }
-      case "delete_dir":
-        await invoke("fs_delete_dir", { path: String(args.path ?? "") });
-        return { ok: true, output: `Deleted directory ${String(args.path)}.` };
-      case "create_dir":
-        await invoke("fs_create_dir", { path: String(args.path ?? "") });
-        return { ok: true, output: `Created directory ${String(args.path)}.` };
+      case "delete_dir": {
+        const target = String(args.path ?? "");
+        await invoke("fs_delete_dir", { path: target });
+        const verifyError = await verifyRemoved(target, "directory");
+        if (verifyError) return { ok: false, output: verifyError };
+        return { ok: true, output: `Deleted directory ${target} — verified removed.` };
+      }
+      case "create_dir": {
+        const target = String(args.path ?? "");
+        await invoke("fs_create_dir", { path: target });
+        const verifyError = await verifyExists(target, true);
+        if (verifyError) return { ok: false, output: verifyError };
+        return { ok: true, output: `Created directory ${target} — verified on disk.` };
+      }
       case "list_dir": {
         const runList = (dir: string) =>
           invoke<FsEntry[]>("fs_list_dir", { path: dir });
@@ -2272,35 +2391,112 @@ async function executeToolUncached(
             pattern: String(args.pattern ?? ""),
             content: Boolean(args.content ?? false),
           });
+        const pattern = String(args.pattern ?? "");
         const requested = String(args.path ?? "").trim();
-        let hits: string[];
-        try {
-          hits = await runSearch(requested || String(workspaceRoot ?? "."));
-        } catch (err) {
-          if (workspaceRoot && requested) {
-            // The model guessed a directory that doesn't exist — retry from
-            // the workspace root so one bad guess doesn't kill the task.
-            hits = await runSearch(workspaceRoot);
-          } else {
-            throw err;
+        const contentMode = Boolean(args.content ?? false);
+        const formatHits = (hits: string[], prefix = "") => {
+          const body = hits.length > 0 ? hits.join("\n") : "No matches found.";
+          return prefix ? `${prefix}\n${body}` : body;
+        };
+        // Models often pass a FILE path as `path`; searching that as a
+        // directory always failed. Search inside the file directly instead.
+        if (requested) {
+          const { st, error } = await readDiskStat(requested);
+          if (!st) {
+            if (workspaceRoot) {
+              // A guessed/missing path should still yield useful results,
+              // but say so explicitly instead of silently changing scope.
+              try {
+                const hits = await runSearch(workspaceRoot);
+                return {
+                  ok: true,
+                  output: formatHits(
+                    hits,
+                    `[Path "${requested}" was not found${error ? ` (${error})` : ""} — searched workspace root ${workspaceRoot} instead.]`,
+                  ),
+                };
+              } catch (fallbackError) {
+                return {
+                  ok: false,
+                  output: `Could not search "${requested}" (${error ?? "not found"}) or workspace root (${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}). Use list_dir to confirm an existing path.`,
+                };
+              }
+            }
+            return {
+              ok: false,
+              output: `Search path not found: ${requested}. Use an existing folder or file path (or list_dir on the workspace root).`,
+            };
+          }
+          if (!st.isDir) {
+            const text = await invoke<string>("fs_read_file", { path: requested });
+            const lines = text.split("\n");
+            const hits: string[] = [];
+            const needle = pattern.toLowerCase();
+            if (contentMode) {
+              lines.forEach((line, i) => {
+                if (needle && line.toLowerCase().includes(needle)) {
+                  hits.push(`${requested}:${i + 1}: ${line.trim()}`);
+                }
+              });
+            } else if (!needle || requested.toLowerCase().includes(needle)) {
+              hits.push(requested);
+            }
+            return {
+              ok: true,
+              output: formatHits(hits),
+              data: { path: requested, isFile: true, matches: hits.length },
+            };
           }
         }
-        return {
-          ok: true,
-          output: hits.length > 0 ? hits.join("\n") : "No matches found.",
-        };
+        const searchRoot = requested || String(workspaceRoot ?? ".");
+        try {
+          const hits = await runSearch(searchRoot);
+          return {
+            ok: true,
+            output: formatHits(hits),
+            data: { path: searchRoot, isFile: false, matches: hits.length },
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            output: `Search failed in ${searchRoot}: ${err instanceof Error ? err.message : String(err)}. Use list_dir to confirm the path or try the workspace root.`,
+          };
+        }
       }
-      case "rename":
-        await invoke("fs_rename", {
-          path: String(args.path ?? ""),
-          newPath: String(args.new_path ?? ""),
-        });
-        return { ok: true, output: `Renamed ${String(args.path)} -> ${String(args.new_path)}.` };
+      case "rename": {
+        const target = String(args.path ?? "");
+        const newPath = String(args.new_path ?? "");
+        await invoke("fs_rename", { path: target, newPath });
+        const verifyError = await verifyExists(newPath, false);
+        if (verifyError) {
+          // Renaming a directory leaves a directory at the destination; check
+          // for existence again before treating it as a failure.
+          const { st } = await readDiskStat(newPath);
+          if (!st) return { ok: false, output: verifyError };
+        }
+        return { ok: true, output: `Renamed ${target} -> ${newPath} — verified on disk.` };
+      }
       case "run_command": {
         const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : null;
+        const targetCwd = cwdArg ? resolveFsPath(cwdArg, workspaceRoot) : (workspaceRoot ?? null);
+        if (targetCwd) {
+          const { st } = await readDiskStat(targetCwd);
+          if (!st) {
+            return {
+              ok: false,
+              output: `Working directory not found: ${targetCwd}. Omit cwd to use the workspace root${workspaceRoot ? ` (${workspaceRoot})` : ""}, or use list_dir to confirm the folder.`,
+            };
+          }
+          if (!st.isDir) {
+            return {
+              ok: false,
+              output: `Working directory is a file, not a folder: ${targetCwd}. Omit cwd to use the workspace root${workspaceRoot ? ` (${workspaceRoot})` : ""}.`,
+            };
+          }
+        }
         const res = await invoke<Record<string, unknown>>("run_command", {
           command: String(args.command ?? ""),
-          cwd: cwdArg ? resolveFsPath(cwdArg, workspaceRoot) : (workspaceRoot ?? null),
+          cwd: targetCwd,
           timeoutSecs: typeof args.timeout_secs === "number" ? Math.round(args.timeout_secs) : null,
           background: args.background === true,
         });
@@ -3604,15 +3800,18 @@ async function executeToolUncached(
 /* ── Tool result cache ─────────────────────────────────────────────────────── */
 /**
  * Agents routinely re-read the same file, directory or search result several
- * times in one turn (and parallel tool batches can contain duplicate calls).
- * A short-lived cache plus in-flight de-duplication removes that repeated I/O
- * while staying invisible to the model — entries expire after a few seconds and
- * every mutating tool wipes the cache before and after it runs.
+ * times across rounds (and even across turns/new chats in the same workspace).
+ * Read-only results are memoised with stat-based freshness validation: a file
+ * hit is reused only while its size/modified time still match, and every
+ * mutating tool wipes the cache so later reads see fresh contents. In-flight
+ * de-duplication prevents parallel rounds/agents from racing the same I/O.
  */
-const TOOL_CACHE_TTL_MS = 4000;
-const TOOL_CACHE_MAX_ENTRIES = 64;
+const FILE_CACHE_TTL_MS = 10 * 60_000;
+const DIR_CACHE_TTL_MS = 60_000;
+const NETWORK_CACHE_TTL_MS = 15_000;
+const TOOL_CACHE_MAX_ENTRIES = 128;
 
-/** Read-only tools whose results can be safely reused for a few seconds. */
+/** Read-only tools whose results can be safely reused while still fresh. */
 const CACHEABLE_TOOLS = new Set<string>([
   "read_file",
   "read_file_range",
@@ -3625,9 +3824,18 @@ const CACHEABLE_TOOLS = new Set<string>([
   "spotify_now_playing",
 ]);
 
+interface ToolCacheValidation {
+  path: string;
+  isDir: boolean;
+  size: number | null;
+  modified: number | null;
+}
+
 interface ToolCacheEntry {
   at: number;
+  ttl: number;
   result: ToolResult;
+  validation?: ToolCacheValidation | null;
 }
 
 const toolCache = new Map<string, ToolCacheEntry>();
@@ -3639,27 +3847,98 @@ export function clearToolCache(): void {
 }
 
 function cacheKeyFor(name: string, args: Record<string, unknown>, workspaceRoot?: string | null): string {
-  let serialized: string;
   try {
-    serialized = JSON.stringify(args);
+    return toolCallSignature(name, args, workspaceRoot);
   } catch {
-    serialized = "{}";
+    return `${name}|${workspaceRoot ?? ""}|{}`;
   }
-  return `${name}|${workspaceRoot ?? ""}|${serialized}`;
 }
 
-function rememberToolResult(key: string, result: ToolResult): void {
+function cacheTtlFor(name: string): number {
+  if (name === "read_file" || name === "read_file_range" || name === "file_info") {
+    return FILE_CACHE_TTL_MS;
+  }
+  if (name === "list_dir" || name === "search_files") return DIR_CACHE_TTL_MS;
+  return NETWORK_CACHE_TTL_MS;
+}
+
+/** Stat metadata recorded with a cached result, used to reject stale hits. */
+async function cacheValidationFor(
+  name: string,
+  args: Record<string, unknown>,
+  workspaceRoot?: string | null,
+): Promise<ToolCacheValidation | null> {
+  if (!inNativeShell()) return null;
+  if (
+    name !== "read_file" &&
+    name !== "read_file_range" &&
+    name !== "file_info" &&
+    name !== "list_dir" &&
+    name !== "search_files"
+  ) {
+    return null;
+  }
+  let target = "";
+  if (typeof args.path === "string" && args.path.trim()) {
+    target = resolveFsPath(args.path, workspaceRoot);
+  } else if (workspaceRoot) {
+    target = workspaceRoot;
+  }
+  if (!target) return null;
+  try {
+    const st = await invoke<{
+      isDir: boolean;
+      size: number | null;
+      modified: number | null;
+    }>("fs_stat", { path: target });
+    return {
+      path: target,
+      isDir: st.isDir,
+      size: st.size ?? null,
+      modified: st.modified ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function validationStillValid(v: ToolCacheValidation): Promise<boolean> {
+  if (!inNativeShell()) return true;
+  try {
+    const st = await invoke<{
+      isDir: boolean;
+      size: number | null;
+      modified: number | null;
+    }>("fs_stat", { path: v.path });
+    return (
+      Boolean(st.isDir) === v.isDir &&
+      (st.size ?? null) === v.size &&
+      (st.modified ?? null) === v.modified
+    );
+  } catch {
+    return false;
+  }
+}
+
+function rememberToolResult(
+  key: string,
+  result: ToolResult,
+  validation: ToolCacheValidation | null,
+  ttl: number,
+): void {
   if (toolCache.size >= TOOL_CACHE_MAX_ENTRIES) {
     const oldest = toolCache.keys().next().value;
     if (oldest !== undefined) toolCache.delete(oldest);
   }
-  toolCache.set(key, { at: Date.now(), result });
+  toolCache.set(key, { at: Date.now(), ttl, result, validation });
 }
 
 /**
  * Execute a single tool call. Returns a ToolResult that is fed back to the
- * model as a `<tool_result>` block. Read-only tools are memoised briefly;
- * mutating tools invalidate the cache so the next read sees fresh contents.
+ * model as a `<tool_result>` block. Arguments are normalized/validated here
+ * too so sub-agents and direct callers get the same guardrails as the main
+ * agent loop. Read-only tools are memoised with freshness checks; mutating
+ * tools invalidate both the tool cache and the workspace map.
  */
 export async function executeTool(
   name: string,
@@ -3670,13 +3949,24 @@ export async function executeTool(
   desktop?: ToolDesktop,
   options?: { noVision?: boolean }
 ): Promise<ToolResult> {
+  const normalized = normalizeToolArgs(name, { ...args });
+  const argError = validateToolArgs(name, normalized);
+  if (argError) return { ok: false, output: argError };
+  args = normalized;
+
   const useCache = CACHEABLE_TOOLS.has(name);
   const mutates = isDestructive(name) || name.startsWith("mcp_");
   const key = cacheKeyFor(name, args, workspaceRoot);
 
   if (useCache) {
     const hit = toolCache.get(key);
-    if (hit && Date.now() - hit.at < TOOL_CACHE_TTL_MS) return hit.result;
+    if (hit && Date.now() - hit.at < hit.ttl) {
+      const fresh = hit.validation ? await validationStillValid(hit.validation) : true;
+      if (fresh) return hit.result;
+      toolCache.delete(key);
+    } else if (hit) {
+      toolCache.delete(key);
+    }
     const pending = toolInflight.get(key);
     if (pending) return pending;
   }
@@ -3685,8 +3975,14 @@ export async function executeTool(
 
   const run = (async () => {
     const result = await executeToolUncached(name, args, workspaceRoot, editor, swarm, desktop, options?.noVision);
-    if (useCache && result.ok) rememberToolResult(key, result);
-    if (mutates) clearToolCache();
+    if (useCache && result.ok) {
+      const validation = await cacheValidationFor(name, args, workspaceRoot);
+      rememberToolResult(key, result, validation, cacheTtlFor(name));
+    }
+    if (mutates) {
+      clearToolCache();
+      // invalidateProjectMap(workspaceRoot);
+    }
     return result;
   })();
 
@@ -4068,12 +4364,305 @@ export function stabilizeStreamingMarkdown(text: string): string {
 }
 
 /**
+ * Coerce common model-invented argument aliases into the canonical schema
+ * names before validation/execution. Weak models repeatedly call e.g.
+ * write_file({path, contents}) or edit_file_lines({file, start, end, text});
+ * without this they fail validation, retry, and burn the turn guessing.
+ */
+export function normalizeToolArgs(
+  name: string,
+  rawArgs: Record<string, unknown>,
+): Record<string, unknown> {
+  if (typeof rawArgs._raw === "string") return rawArgs;
+  const out: Record<string, unknown> = { ...rawArgs };
+  const toText = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) return v.map((x) => (typeof x === "string" ? x : String(x))).join("\n");
+    if (v && typeof v === "object") return JSON.stringify(v, null, 2);
+    return String(v);
+  };
+  const take = (canonical: string, aliases: string[], asText = false) => {
+    if (out[canonical] !== undefined && out[canonical] !== null) {
+      if (asText && typeof out[canonical] !== "string") out[canonical] = toText(out[canonical]);
+      return;
+    }
+    for (const key of aliases) {
+      if (out[key] !== undefined && out[key] !== null) {
+        out[canonical] = asText ? toText(out[key]) : out[key];
+        return;
+      }
+    }
+  };
+  const coerceNumber = (key: string) => {
+    const v = out[key];
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) {
+      out[key] = Number(v);
+    }
+  };
+  const coerceBool = (key: string) => {
+    const v = out[key];
+    if (typeof v !== "string") return;
+    if (/^(?:true|1|yes|on)$/i.test(v.trim())) out[key] = true;
+    else if (/^(?:false|0|no|off)$/i.test(v.trim())) out[key] = false;
+  };
+
+  take("path", [
+    "file",
+    "file_path",
+    "filepath",
+    "filePath",
+    "file_name",
+    "filename",
+    "fileName",
+  ]);
+  if (
+    name === "list_dir" ||
+    name === "search_files" ||
+    name === "delete_dir" ||
+    name === "create_dir"
+  ) {
+    take("path", ["dir", "directory", "dir_path", "folder", "root"]);
+  }
+  if (name === "write_file" || name === "append_file" || name === "edit_file_lines") {
+    take(
+      "content",
+      ["contents", "text", "code", "body", "new_content", "newContent", "value", "data"],
+      true,
+    );
+  }
+  if (name === "replace_in_file") {
+    take("search", ["find", "old", "old_string", "oldString", "search_string", "query", "match", "needle"], true);
+    take("replace", ["replacement", "new", "new_string", "newString", "replace_with", "with"], true);
+    take("all", ["replace_all", "replaceAll"]);
+    coerceBool("all");
+  }
+  if (name === "search_files") {
+    take("pattern", ["query", "glob", "substring", "term", "search", "name", "text"]);
+    coerceBool("content");
+  }
+  if (name === "web_search") {
+    take("query", ["q", "pattern", "search", "term", "text"]);
+  }
+  if (name === "web_fetch") {
+    take("url", ["link", "href", "uri"]);
+  }
+  if (name === "rename" || name === "copy_file") {
+    take("new_path", ["destination", "dest", "newPath", "to", "target", "new"]);
+  }
+  if (name === "read_file_range" || name === "edit_file_lines") {
+    if (out.start_line === undefined || out.start_line === null) {
+      const rawRange = out.range ?? out.line_range ?? out.lineRange ?? out.lines;
+      if (typeof rawRange === "string") {
+        const rangeMatch = rawRange.match(/^\s*(\d+)\s*(?:-|\.\.|:|to)\s*(\d+)\s*$/i);
+        if (rangeMatch) {
+          out.start_line = Number(rangeMatch[1]);
+          out.end_line = Number(rangeMatch[2]);
+        } else if (/^\s*\d+\s*$/.test(rawRange)) {
+          out.start_line = Number(rawRange);
+        }
+      } else if (Array.isArray(rawRange) && rawRange.length === 2) {
+        out.start_line = rawRange[0];
+        out.end_line = rawRange[1];
+      }
+    }
+    take("start_line", ["start", "startLine", "from", "line", "start_line_number", "first_line"]);
+    take("end_line", ["end", "endLine", "to", "end_line_number", "last_line"]);
+    coerceNumber("start_line");
+    coerceNumber("end_line");
+  }
+  if (name === "run_command") {
+    take("command", ["cmd", "commandLine", "command_line", "script", "shell"]);
+    take("cwd", ["dir", "directory", "workdir", "working_directory", "workingDirectory", "folder"]);
+    take("timeout_secs", ["timeout", "timeoutSec", "timeout_seconds", "timeoutSeconds"]);
+    take("background", ["bg", "run_in_background", "runInBackground"]);
+    coerceNumber("timeout_secs");
+    coerceBool("background");
+  }
+  if (name === "git_commit") {
+    take("message", ["msg", "commit_message", "commitMessage"], true);
+  }
+
+  // Generic schema-type coercion: numeric strings for integers/numbers and
+  // true/false strings for booleans. Safe because it only touches fields the
+  // schema defines.
+  if (isToolName(name)) {
+    const props = TOOL_JSON_SCHEMAS[name].parameters.properties;
+    for (const [key, def] of Object.entries(props)) {
+      if (out[key] === undefined || out[key] === null) continue;
+      if (def.type === "integer" || def.type === "number") {
+        if (
+          typeof out[key] === "string" &&
+          out[key].trim() !== "" &&
+          Number.isFinite(Number(out[key]))
+        ) {
+          out[key] = Number(out[key]);
+        }
+      } else if (def.type === "boolean") {
+        coerceBool(key);
+      } else if (def.type === "string" && typeof out[key] !== "string") {
+        if (
+          typeof out[key] === "number" ||
+          typeof out[key] === "boolean" ||
+          Array.isArray(out[key])
+        ) {
+          out[key] = toText(out[key]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeIdentityPath(input: string): string {
+  let s = input.trim().replace(/\\/g, "/");
+  if (!s) return "";
+  s = s.replace(/\/+/g, "/");
+  s = s.replace(/\/\.(?=\/|$)/g, "");
+  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) s = s.replace(/\/+$/, "");
+  return s;
+}
+
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableSerialize(item)).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableSerialize(record[key])}`).join(",")}}`;
+}
+
+/**
+ * Stable identity for a tool call after alias/type normalization and path
+ * canonicalization. Used for caching and duplicate detection so
+ * `read_file({file_path: "./a.ts"})` and `read_file({path: "/root/a.ts"})`
+ * collapse to the same call.
+ */
+export function toolCallSignature(
+  name: string,
+  rawArgs: Record<string, unknown>,
+  workspaceRoot?: string | null,
+): string {
+  const normalized = normalizeToolArgs(name, { ...rawArgs });
+  const schema = isToolName(name) ? TOOL_JSON_SCHEMAS[name] : null;
+  const keys = schema
+    ? Object.keys(schema.parameters.properties)
+    : Object.keys(normalized).filter((key) => !key.startsWith("_")).sort();
+  const canonical: Record<string, unknown> = {};
+  for (const key of keys) {
+    let value = normalized[key];
+    if (value === undefined || value === null) {
+      if (key === "all" || key === "content" || key === "background" || key === "staged") {
+        value = false;
+      } else if (name === "read_file_range" && key === "start_line") {
+        value = 1;
+      } else if ((name === "read_file_range" || name === "edit_file_lines") && key === "end_line") {
+        value = 0;
+      } else if (name === "run_command" && key === "cwd") {
+        value = workspaceRoot ?? null;
+      } else {
+        continue;
+      }
+    }
+    if ((key === "path" || key === "new_path") && value !== null) {
+      const cleaned = String(value).replace(/^["']+|["']+$/g, "").trim();
+      value = normalizeIdentityPath(resolveFsPath(cleaned, workspaceRoot));
+    } else if (key === "cwd" && name === "run_command" && value !== null) {
+      const cleaned = String(value).trim();
+      value = cleaned
+        ? normalizeIdentityPath(resolveFsPath(cleaned, workspaceRoot))
+        : workspaceRoot
+          ? normalizeIdentityPath(resolveFsPath(workspaceRoot, null))
+          : null;
+    } else if (typeof value === "string") {
+      if (key === "command" || key === "url" || key === "query" || key === "message" || key === "question") {
+        value = value.trim();
+      }
+      if (name === "search_files" && key === "pattern") value = value.trim().toLowerCase();
+    }
+    canonical[key] = value;
+  }
+  return `${name}|${workspaceRoot ? normalizeIdentityPath(workspaceRoot) : ""}|${stableSerialize(canonical)}`;
+}
+
+export interface LineRangeResult {
+  ok: boolean;
+  output: string;
+  start: number;
+  end: number;
+  total: number;
+  error?: string;
+}
+
+/**
+ * Slice a file's text with explicit 1-based inclusive line bounds. Never
+ * returns a silent empty success for an out-of-range start — that ambiguity
+ * makes models retry ranges endlessly.
+ */
+export function sliceLineRange(
+  content: string,
+  startLine = 1,
+  endLine = 0,
+): LineRangeResult {
+  const lines = content.split("\n");
+  const total = lines.length;
+  const start = startLine;
+  const end = endLine;
+  if (!Number.isInteger(start) || start < 1) {
+    return {
+      ok: false,
+      output: "",
+      start: Number.isFinite(start) ? start : 0,
+      end: 0,
+      total,
+      error: `start_line must be a positive integer (got ${String(startLine)}).`,
+    };
+  }
+  if (!Number.isInteger(end) || end < 0) {
+    return {
+      ok: false,
+      output: "",
+      start,
+      end: Number.isFinite(end) ? end : 0,
+      total,
+      error: `end_line must be 0 (EOF) or a positive integer (got ${String(endLine)}).`,
+    };
+  }
+  if (end > 0 && end < start) {
+    return {
+      ok: false,
+      output: "",
+      start,
+      end,
+      total,
+      error: `end_line (${end}) must be >= start_line (${start}).`,
+    };
+  }
+  if (start > total) {
+    return {
+      ok: false,
+      output: "",
+      start,
+      end,
+      total,
+      error: `Requested start_line ${start} is past EOF: the file has only ${total} line(s).`,
+    };
+  }
+  const resolvedEnd = end === 0 ? total : Math.min(end, total);
+  const body = lines.slice(start - 1, resolvedEnd).join("\n");
+  const note =
+    end > total
+      ? `\n[Note: requested end_line ${end} exceeds EOF (${total} lines); returned through line ${total}.]`
+      : "";
+  return { ok: true, output: body + note, start, end: resolvedEnd, total };
+}
+
+/**
  * Pre-flight validation for a parsed tool call. Returns an error string to
  * feed back to the model (WITHOUT executing) when required arguments are
- * missing or the argument blob never parsed as JSON (`_raw`). This is the
- * main anti-hallucination guard: a call like read_file({}) or
- * write_file({path}) gets corrected by the model instead of executing a
- * garbage invocation whose generic failure invites guessing loops.
+ * missing, invalidly typed/out of range, or the argument blob never parsed as
+ * JSON (`_raw`). This is the main anti-hallucination guard: a call like
+ * read_file({}) or write_file({path}) gets corrected by the model instead of
+ * executing a garbage invocation whose generic failure invites guessing
+ * loops.
  */
 export function validateToolArgs(
   name: string,
@@ -4097,13 +4686,88 @@ export function validateToolArgs(
       (typeof v === "string" && v.trim() === "" && !allowEmpty.has(key))
     );
   });
-  if (missing.length === 0) return null;
   const valid = Object.keys(params.properties ?? {});
-  return (
-    `Missing required argument(s) for "${name}": ${missing.join(", ")}. ` +
-    `Valid arguments: ${valid.join(", ") || "(none)"}. ` +
-    `Re-emit the call including every required argument with a verified value — do not guess paths or values you have not checked.`
-  );
+  if (missing.length > 0) {
+    return (
+      `Missing required argument(s) for "${name}": ${missing.join(", ")}. ` +
+      `Valid arguments: ${valid.join(", ") || "(none)"}. ` +
+      `Re-emit the call including every required argument with a verified value — do not guess paths or values you have not checked.`
+    );
+  }
+
+  const problems: string[] = [];
+  for (const [key, def] of Object.entries(params.properties ?? {})) {
+    const v = args[key];
+    if (v === undefined || v === null) continue;
+    if (def.type === "integer" && !Number.isInteger(v)) {
+      problems.push(`${key} must be an integer (got ${JSON.stringify(v)})`);
+    } else if (def.type === "number" && (typeof v !== "number" || !Number.isFinite(v))) {
+      problems.push(`${key} must be a number (got ${JSON.stringify(v)})`);
+    } else if (def.type === "boolean" && typeof v !== "boolean") {
+      problems.push(`${key} must be true or false (got ${JSON.stringify(v)})`);
+    } else if (def.type === "string" && typeof v !== "string") {
+      problems.push(`${key} must be a string (got ${JSON.stringify(v)})`);
+    } else if (def.type === "array" && !Array.isArray(v)) {
+      problems.push(`${key} must be an array (got ${JSON.stringify(v)})`);
+    } else if (def.type === "object" && (typeof v !== "object" || Array.isArray(v))) {
+      problems.push(`${key} must be an object (got ${JSON.stringify(v)})`);
+    }
+    if (def.enum && !def.enum.includes(String(v))) {
+      problems.push(`${key} must be one of: ${def.enum.join(", ")}`);
+    }
+  }
+
+  for (const key of ["path", "new_path"]) {
+    if (typeof args[key] === "string" && args[key].includes("\0")) {
+      problems.push(`${key} contains a NUL character`);
+    }
+  }
+  if (name === "read_file_range" || name === "edit_file_lines") {
+    const start = args.start_line;
+    const end = args.end_line;
+    if (start !== undefined && (typeof start !== "number" || !Number.isInteger(start) || start < 1)) {
+      problems.push("start_line must be a positive integer (1-based)");
+    }
+    if (end !== undefined && (typeof end !== "number" || !Number.isInteger(end) || end < 0)) {
+      problems.push("end_line must be 0 (EOF) or a positive integer");
+    }
+    if (
+      typeof start === "number" &&
+      typeof end === "number" &&
+      end > 0 &&
+      end < start
+    ) {
+      problems.push(`end_line (${end}) must be >= start_line (${start})`);
+    }
+  }
+  if (name === "run_command" && args.timeout_secs !== undefined) {
+    const timeout = args.timeout_secs;
+    if (
+      typeof timeout !== "number" ||
+      !Number.isInteger(timeout) ||
+      timeout < 1 ||
+      timeout > 1800
+    ) {
+      problems.push("timeout_secs must be an integer between 1 and 1800");
+    }
+  }
+  if (name === "replace_in_file" && typeof args.search === "string" && args.search.length === 0) {
+    problems.push("search must be a non-empty string");
+  }
+  if (name === "rename" || name === "copy_file") {
+    const source = String(args.path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const destination = String(args.new_path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (source && destination && source === destination) {
+      problems.push("path and new_path must be different");
+    }
+  }
+  if (problems.length > 0) {
+    return (
+      `Invalid arguments for "${name}": ${problems.join("; ")}. ` +
+      `Re-emit the call with corrected arguments — do not guess paths, line numbers, or values.`
+    );
+  }
+  return null;
 }
 
 /**
@@ -4341,12 +5005,22 @@ export const AGENTIC_PROMPT = `
 You are Struct, a helpful AI assistant with REAL tool access. You CAN search the web, read files, and run commands — through tool calls. NEVER claim you lack internet or system access: if a tool below covers the request, USE it.
 
 ## Debugging protocol (bugs, failures, "fix this")
+Do not repeat identical tool calls — use their results. Be as efficient as possible and get straight to the point; if the problem is unclear, ask the user or inspect it directly.
 1. Reproduce or observe the failure first (read the error, run the failing check) — do not guess from the surface.
 2. Find the exact code path: search_files for the symbol/route, then read_file_range on the specific lines. Do not skim whole files when a range will do.
 3. Make the smallest edit that addresses the root cause. Do not refactor unrelated code.
-4. Re-run the exact failing check (type-check, test, or command). If it still fails, read the NEW error and iterate on the cause — do not repeat a fix that already failed.
+4. Re-run the exact failing check (type-check, test, or command) ONCE after the edit. If it still fails, read the NEW error and iterate on the cause — do not repeat a fix that already failed.
 5. If the same approach fails twice, stop and change approach or report the blocker with evidence. Never endlessly retry, re-read identical files, or describe likely causes you did not verify.
 6. Batch independent calls (multiple reads/searches) into ONE tool block — one call per round wastes turns. Prefer read_file_range over whole files, and search_files over listing folders.
+
+## Efficiency rules (mandatory — every new chat and every round)
+- A workspace architecture map is included in the system context when a folder is open. It already lists the files and symbols: use it to go straight to the right file. Do NOT call list_dir on the workspace root and do NOT run a broad search_files just to discover the project layout again.
+- Before every tool call, check the conversation and the workspace map: if that tool with those arguments (or a range of the same file) already ran, its result is already available. Never repeat it. A repeated identical call is wasted work and is blocked/cached by the runtime.
+- If you read a file once, do not read the whole file again; request only a narrow, previously-unread line range if needed. A full file read already gives you every line it returned.
+- New chats in the same workspace share the same project map and verified file cache: build on those facts instead of rediscovering folders, files, or obvious symbols from scratch.
+- Batch all independent reads/searches into ONE tool block. One call per round is slow and wastes the user's time.
+- After editing, verify with the single most focused check (one type-check/test command, or one read of the changed lines). Do not run the same verification command repeatedly without a new reason/error.
+- If a tool call fails, read the exact error. Fix the arguments or change approach; never retry the identical failing call.
 
 ## AVAILABLE TOOLS
 Web:

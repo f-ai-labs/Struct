@@ -199,9 +199,13 @@ export async function loadChatHistory(): Promise<Message[]> {
  *  would grow session files without bound, so drop the image payloads (the
  *  screenshot file paths stay in the tool activity data). */
 function withoutTransientImages(messages: Message[]): Message[] {
-  return messages.map((m) =>
-    m.images?.length ? { ...m, images: undefined } : m
-  );
+  return messages.map((m) => {
+    let next = m.images?.length ? { ...m, images: undefined } : m;
+    if (m.toolTranscript?.length) {
+      next = { ...next, toolTranscript: withoutTransientImages(m.toolTranscript) };
+    }
+    return next;
+  });
 }
 
 export async function saveChatHistory(messages: Message[]): Promise<void> {

@@ -11,13 +11,14 @@ import { ErrorProvider } from './errorContext'
 // only ever the chat interface.
 const App = lazy(() => import('./App.tsx'))
 const DesktopWindow = lazy(() => import('./DesktopWindow.tsx'))
+const IdeWindow = lazy(() => import('./IdeWindow.tsx'))
 const windowMode = new URLSearchParams(window.location.search).get('window')
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorProvider>
       <Suspense fallback={null}>
-        {windowMode === 'desktop' ? <DesktopWindow /> : <App />}
+        {windowMode === 'desktop' ? <DesktopWindow /> : windowMode === 'ide' ? <IdeWindow /> : <App />}
       </Suspense>
     </ErrorProvider>
   </StrictMode>,
