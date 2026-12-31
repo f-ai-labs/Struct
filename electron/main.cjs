@@ -2242,6 +2242,10 @@ function launchDl(a) {
   return null
 }
 function needWin() {
+  // Parent the dialog to the IDE window when it exists, so file/folder
+  // pickers show on top of the window the user is actually interacting with.
+  // Fall back to the main window when the IDE window is not open.
+  if (ideWindow && !ideWindow.isDestroyed()) return ideWindow
   if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Struct window is not available')
   return mainWindow
 }

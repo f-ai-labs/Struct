@@ -211,7 +211,7 @@ body {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(120, 120, 120, 0.28) transparent;
+  scrollbar-color: rgba(120, 120, 120, 0) transparent;
 }
 
 ::-webkit-scrollbar {

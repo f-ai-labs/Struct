@@ -16,21 +16,26 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { IconType } from "react-icons";
+import { BiDockBottom, BiDockLeft, BiDockRight, } from "react-icons/bi";
+import { IoIosGitNetwork } from "react-icons/io";
+import { VscNewFolder } from "react-icons/vsc";
+import { FaFileCirclePlus } from "react-icons/fa6";
+import ScrambledText from "../src/component/ScrambledText";
 import {
   IoFolderOpenOutline,
   IoRefreshOutline,
-  IoSaveOutline,
+  // IoSaveOutline,
   IoChevronDown,
   IoChevronForward,
   IoDocumentOutline,
   IoClose,
   IoSearchOutline,
-  IoAddOutline,
-  IoFolderOutline,
+  // IoAddOutline,
+  // IoFolderOutline,
   IoTerminalOutline,
   IoTrashOutline,
-  IoChevronBackOutline,
-  IoChevronForwardOutline,
+  // IoChevronBackOutline,
+  // IoChevronForwardOutline,
 } from "react-icons/io5";
 import {
   SiCss,
@@ -49,6 +54,7 @@ import {
   SiYaml,
 } from "react-icons/si";
 import structIcon from "./assets/images/icon.png";
+import { pickFiles } from "./lib/attachments";
 
 self.MonacoEnvironment = {
   getWorker(_workerId, label) {
@@ -114,7 +120,7 @@ interface MenuDef {
 }
 
 const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
-const MAX_EDIT_BYTES = 2_000_000;
+const MAX_EDIT_BYTES = 100_000_000;
 
 function langFor(path: string): string {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
@@ -231,6 +237,7 @@ export default function IdeWindow() {
   const fitAddonRef = useRef<FitAddon | null>(null);
   const [creatingItem, setCreatingItem] = useState<{ type: "file" | "folder"; parentPath: string } | null>(null);
   const [newItemName, setNewItemName] = useState<string>("");
+  //fix coming
   const [saving, setSaving] = useState(false);
   const [recentClosed, setRecentClosed] = useState<string[]>([]);
 
@@ -259,9 +266,20 @@ export default function IdeWindow() {
     async (folder: string) => {
       setError(null);
       try {
+        // Dispose old models / tabs when switching roots
+        for (const model of modelsRef.current.values()) {
+          model.dispose();
+        }
+        modelsRef.current.clear();
+        setTabs([]);
+        setActivePath(null);
+        editorRef.current?.setModel(null);
+
         setEntriesByDir(new Map());
         setExpanded(new Set([folder]));
         setTerminalCwd(folder);
+        setSearchQuery("");
+        setSearchResults([]);
         await listDir(folder);
         setRoot(folder);
       } catch (e) {
@@ -358,6 +376,34 @@ export default function IdeWindow() {
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [desk, openFolder]);
+
+  const pickAndOpenFiles = useCallback(async () => {
+    if (!desk) return;
+    setOpenMenu(null);
+    try {
+      const picked = await pickFiles();
+      for (const p of picked) await openFile(p);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [desk, pickFiles, openFile]);
+
+  const closeFolder = useCallback(() => {
+    setOpenMenu(null);
+    setRoot(null);
+    setEntriesByDir(new Map());
+    setExpanded(new Set());
+    setTabs([]);
+    setActivePath(null);
+    editorRef.current?.setModel(null);
+    setTerminalCwd("");
+    setSearchQuery("");
+    setSearchResults([]);
+    for (const model of modelsRef.current.values()) {
+      model.dispose();
+    }
+    modelsRef.current.clear();
+  }, []);
 
   const toggleDir = useCallback(
     (entry: FsEntry) => {
@@ -568,6 +614,7 @@ export default function IdeWindow() {
     {
       label: "File",
       items: [
+        { label: "Open File", action: () => void pickAndOpenFiles() },
         { label: "Open folder…", action: () => void pickFolder() },
         { label: "New file", action: () => { if (root) { setCreatingItem({ type: "file", parentPath: root }); setNewItemName(""); setOpenMenu(null); } }, disabled: !root },
         { label: "New folder", action: () => { if (root) { setCreatingItem({ type: "folder", parentPath: root }); setNewItemName(""); setOpenMenu(null); } }, disabled: !root },
@@ -695,13 +742,12 @@ export default function IdeWindow() {
                 <>
                   {expanded.has(e.path) ? <IoChevronDown size={11} className="shrink-0 text-[var(--text-muted)]" /> : <IoChevronForward size={11} className="shrink-0 text-[var(--text-muted)]" />}
                   {expanded.has(e.path)
-                    ? <IoFolderOpenOutline size={14} className="shrink-0 text-[#dcb67a]" />
-                    : <IoFolderOutline size={14} className="shrink-0 text-[#dcb67a]" />}
+                    }
                 </>
               ) : (
                 <>
                   <span className="w-[11px] shrink-0" />
-                  <FileIcon path={e.path} size={14} />
+                  <FileIcon path={e.path} size={17} />
                 </>
               )}
               <span className="truncate">{e.name}</span>
@@ -727,11 +773,30 @@ export default function IdeWindow() {
   return (
     <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-[var(--bg-base)] text-[var(--text-primary)]">
       {/* Top bar */}
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-(--border) bg-[var(--bg-panel)] px-3">
+      <header className="flex h-10 shrink-0 items-center gap-2 bg-[var(--bg-panel)] px-4 py-2 rounded-lg">
         <div className="flex items-center gap-2 pr-2">
           <img src={structIcon} alt="" className="h-5 w-5 rounded" draggable={false} />
-          <span className="text-[12px] font-semibold tracking-tight">Struct IDE</span>
         </div>
+
+        {!sidebarCollapsed && (
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+            title="Collapse sidebar"
+          >
+            <BiDockLeft size={19} />
+          </button>
+        )}
+        {sidebarCollapsed && (<button 
+            type = "button"
+            onClick={()=>setSidebarCollapsed(false)}
+            className = "rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+            title = "Open sidebar">
+              <BiDockRight size = {19}/>
+
+          </button>)}
+
         {nav.map((menu) => (
           <div key={menu.label} className="relative">
             <button
@@ -765,25 +830,29 @@ export default function IdeWindow() {
             )}
           </div>
         ))}
-        <button
+
+        {/* <button
           type="button"
           onClick={() => void pickFolder()}
           className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
           title="Open project folder"
         >
-          <IoFolderOpenOutline size={13} /> Open folder
-        </button>
+          <IoFolderOpenOutline size={14} />
+          <span>Open Folder</span>
+        </button> */}
+
         <span className="min-w-0 flex-1 truncate px-2 text-center font-mono text-[11px] text-[var(--text-muted)]">
           {root ?? "No folder open"}
         </span>
-        <button
+
+        {/* <button
           type="button"
           disabled={!activePath}
           onClick={() => activePath && void saveFile(activePath)}
           className="flex items-center gap-1.5 rounded-md bg-(--fill-1) px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-40"
         >
           <IoSaveOutline size={13} /> {saving ? "Saving…" : "Save"}
-        </button>
+        </button> */}
       </header>
 
       {error && (
@@ -795,15 +864,15 @@ export default function IdeWindow() {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden px-1 py-2">
         {/* Sidebar */}
         {!sidebarCollapsed ? (
           <>
             <aside
-              className="flex shrink-0 flex-col overflow-hidden border-r border-(--border) bg-[var(--bg-panel)]"
+              className="flex shrink-0 flex-col overflow-hidden bg-[var(--bg-panel)] border rounded-lg border-(--fill-1) py-1 px-3"
               style={{ width: sidebarWidth, minWidth: 180, maxWidth: 600 }}
             >
-              <div className="flex shrink-0 items-center gap-1 border-b border-(--border) px-2 py-1.5">
+              <div className="flex shrink-0 items-center gap-1 px-2 py-1.5" >
                 <span className="min-w-0 flex-1 truncate text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   {root ? basename(root) : "Explorer"}
                 </span>
@@ -814,7 +883,7 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35"
                   title="New file"
                 >
-                  <IoAddOutline size={14} />
+                  <FaFileCirclePlus size=  {17}/>
                 </button>
                 <button
                   type="button"
@@ -823,7 +892,7 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35"
                   title="New folder"
                 >
-                  <IoFolderOutline size={13} />
+                  <VscNewFolder size = {17}/>
                 </button>
                 <button
                   type="button"
@@ -832,20 +901,21 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35"
                   title="Refresh"
                 >
-                  <IoRefreshOutline size={13} />
+                  <IoRefreshOutline size={17} />
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSidebarCollapsed(true)}
-                  className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
-                  title="Collapse sidebar"
+                  disabled={!root}
+                  onClick={() => void closeFolder()}
+                  className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35 hover:text-red-400"
+                  title="Close folder"
                 >
-                  <IoChevronBackOutline size={13} />
+                  <IoClose size={20} />
                 </button>
               </div>
 
-              <div className="shrink-0 border-b border-(--border) p-2">
-                <div className="flex items-center gap-1.5 rounded-md border border-(--border) bg-(--fill-1) px-2 py-1.5 focus-within:border-(--accent)">
+              <div className="shrink-0  p-2">
+                <div className="flex items-center gap-1.5 rounded-md  bg-(--fill-1) px-2 py-1.5 focus-within:border-(--accent)">
                   <IoSearchOutline size={12} className="shrink-0 text-[var(--text-muted)]" />
                   <input
                     type="text"
@@ -863,7 +933,7 @@ export default function IdeWindow() {
               </div>
 
               {creatingItem && (
-                <div className="shrink-0 border-b border-(--border) px-2 py-1.5">
+                <div className="shrink-0  px-2 py-1.5">
                   <input
                     type="text"
                     value={newItemName}
@@ -873,7 +943,7 @@ export default function IdeWindow() {
                       else if (e.key === "Escape") { setCreatingItem(null); setNewItemName(""); }
                     }}
                     placeholder={creatingItem.type === "file" ? "File name..." : "Folder name..."}
-                    className="w-full rounded-md border border-(--border) bg-(--fill-1) px-2 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-(--accent)"
+                    className="w-full rounded-md bg-(--fill-1) px-2 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-(--accent)"
                     autoFocus
                   />
                 </div>
@@ -906,18 +976,18 @@ export default function IdeWindow() {
                 ) : (
                   <div className="px-3 py-2 text-[12px] leading-relaxed text-[var(--text-muted)]">
                     <p>Open a project folder to browse and edit files.</p>
-                    <button
+                    {/* <button
                       type="button"
                       onClick={() => void pickFolder()}
                       className="mt-2 rounded-md border border-(--border) bg-(--fill-1) px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
                     >
                       Open folder
-                    </button>
+                    </button> */}
                   </div>
                 )}
               </div>
 
-              <div className="flex shrink-0 items-center justify-between border-t border-(--border) px-2.5 py-1 text-[10.5px] text-[var(--text-muted)]">
+              {/* <div className="flex shrink-0 items-center justify-between border-t border-(--border) px-2.5 py-1 text-[10.5px] text-[var(--text-muted)]">
                 <span>{root && entriesByDir.get(root) ? `${entriesByDir.get(root)!.length} items` : "0 items"}</span>
                 <button
                   type="button"
@@ -927,7 +997,7 @@ export default function IdeWindow() {
                 >
                   <IoTerminalOutline size={12} /> Terminal
                 </button>
-              </div>
+              </div> */}
             </aside>
 
             {/* Resize handle */}
@@ -952,30 +1022,49 @@ export default function IdeWindow() {
             />
           </>
         ) : (
-          <div className="flex w-9 shrink-0 flex-col items-center gap-2 border-r border-(--border) bg-[var(--bg-panel)] py-2">
-            <button
+          <div className="flex w-12 shrink-0 flex-col items-center gap-2 bg-[var(--bg-panel)] py-2">
+            <button type = "button"
+            onClick = {()=> void setShowTerminal(true)}
+              className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+            
+            >
+              <IoTerminalOutline size = {20}/>
+            </button>
+            {/* <button
               type="button"
               onClick={() => setSidebarCollapsed(false)}
               className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               title="Expand sidebar"
             >
               <IoChevronForwardOutline size={15} />
-            </button>
+            </button> */}
             <button
               type="button"
               onClick={() => void pickFolder()}
               className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               title="Open folder"
             >
-              <IoFolderOpenOutline size={14} />
+              <IoFolderOpenOutline size={20} />
             </button>
+            <button 
+            type = "button"
+              className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+            
+            >
+              <IoIosGitNetwork size = {21} />
+
+            </button>
+            <button
+              className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
+
+            ></button>
           </div>
         )}
 
         {/* Main editor area */}
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-editor)]">
           {tabs.length > 0 && (
-            <div className="flex shrink-0 items-end gap-0.5 overflow-x-auto border-b border-(--border) bg-[var(--bg-base)] px-2 pt-1.5">
+            <div className="flex shrink-0 items-end gap-0.5 overflow-x-auto bg-[var(--bg-base)] px-2 pt-1.5">
               {tabs.map((t) => (
                 <div
                   key={t.path}
@@ -1037,10 +1126,21 @@ export default function IdeWindow() {
           <div ref={editorHostRef} className="min-h-0 flex-1" />
 
           {tabs.length === 0 && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-10 flex justify-center">
-              <p className="text-[12px] text-[var(--text-muted)]">
-                {root ? "Pick a file on the left to start editing" : "Open a project folder to start editing"}
-              </p>
+            <div className=" top-90 pointer-events-none absolute inset-x-0 flex justify-center">
+              <ScrambledText
+                className="scrambled-text-demo"
+                effect="scramble"
+                radius={100}
+                strength={1}
+                trail={0.6}
+                duration={1.2}
+                speed={0.5}
+                scrambleChars=".:."
+                clickBurst
+                intro
+              >
+                Open folder/files
+              </ScrambledText>
             </div>
           )}
 
@@ -1061,7 +1161,7 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
                   title="Clear terminal"
                 >
-                  <IoTrashOutline size={12} />
+                  <IoTrashOutline size={18} />
                 </button>
                 <button
                   type="button"
@@ -1070,7 +1170,7 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35"
                   title="Restart terminal"
                 >
-                  <IoRefreshOutline size={12} />
+                  <IoRefreshOutline size={18} />
                 </button>
                 <button
                   type="button"
@@ -1078,7 +1178,7 @@ export default function IdeWindow() {
                   className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
                   title="Close terminal"
                 >
-                  <IoClose size={12} />
+                  <BiDockBottom size = {18}/>
                 </button>
               </div>
             </div>
@@ -1115,14 +1215,16 @@ export default function IdeWindow() {
       </div>
 
       {/* Status bar */}
-      <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-(--border) bg-[var(--bg-panel)] px-3 font-mono text-[10.5px] text-[var(--text-muted)]">
+      <footer className="flex h-6 shrink-0 items-center justify-between gap-3 bg-[var(--bg-panel)] px-3 font-mono text-[10.5px] text-[var(--text-muted)]">
         <span className="min-w-0 truncate">
-          {activeTab ? `${activeTab.name}${activeTab.dirty ? " • unsaved" : ""}` : root ? basename(root) : "Struct IDE"}
+          {activeTab ? `${activeTab.name}${activeTab.dirty ? " • unsaved" : ""}` : root ? basename(root) : ""}
         </span>
         <div className="flex shrink-0 items-center gap-3">
           {activePath && <span>Ln {cursor.line}, Col {cursor.column}</span>}
           {activePath && <span>{langFor(activePath)}</span>}
-          <span>Spaces: 2</span>
+          <span>{root && entriesByDir.get(root) ? `${entriesByDir.get(root)!.length} items` : "0 items"}</span>
+
+          {/* <span>Spaces: 2</span> */}
           <span>UTF-8</span>
         </div>
       </footer>
