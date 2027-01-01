@@ -127,6 +127,8 @@ import {
   toolCategory,
   TOOL_JSON_SCHEMAS,
   normalizeToolArgs,
+  toolCallSignature,
+  mergeOverlappingReadRanges,
   validateToolArgs,
   hasTruncatedToolMarkup,
   toolTimeoutMs,
@@ -163,12 +165,13 @@ import {
   type UiSettings,
 } from "./uiSettings";
 import { getActiveLanguage, setActiveLanguage } from "./i18n";
-import { IoAlertSharp, /*IoBarChartOutline, IoBugOutline*/ IoCheckmark, IoCodeSlashOutline, IoCopyOutline, IoDesktopOutline, IoFolderOutline, /*IoSparkles*/ /*IoTerminal,*/ IoThumbsDownSharp, IoThumbsUpSharp, /*IoInformation*/ } from "react-icons/io5";
+import { IoAlertSharp, /*IoBarChartOutline, IoBugOutline*/ IoCheckmark, IoCopyOutline, IoFolderOutline, /*IoSparkles*/ /*IoTerminal,*/ IoThumbsDownSharp, IoThumbsUpSharp, /*IoInformation*/ } from "react-icons/io5";
 import { shortPath } from "./utils";
 import { providerFetch as platformFetch } from "./providerConnection";
 // import { IoStop } from "react-icons/io5";
 const SettingsPanel = lazy(() => import("./components/SettingsPanel"));
 import { invoke, listen, isNativeRuntime, saveDialog, openDialog } from "./native";
+import { BiDockRight } from "react-icons/bi";
 type JsonDict = Record<string, unknown>;
 
 /** An open file in the chat's built-in viewer (the whole editor lives here now). */
@@ -3514,12 +3517,31 @@ MCP call rules:
         if (name.startsWith("mcp_")) return mcpTools.get(name)?.readOnly !== true;
         return false;
       };
+      const duplicateCallCounts = new Map<string, number>();
       const duplicateResult = (
+        key: string,
         cached: { ok: boolean; output: string; data?: unknown; images?: string[] },
-      ) => ({
-        ...cached,
-        output: `${cached.output}\n\n[Note: this exact tool call already ran earlier this turn and its result is shown above. It was NOT run again. Do not repeat it — use the result and continue with the next step or answer.]`,
-      });
+      ) => {
+        const count = (duplicateCallCounts.get(key) ?? 0) + 1;
+        duplicateCallCounts.set(key, count);
+        if (count >= 2) {
+          // Returning the same big payload again just burns context and lets
+          // weak models loop forever. Block it with a short stub (no payload,
+          // no images) — the result is already in the conversation above.
+          return {
+            ok: cached.ok,
+            data: cached.data,
+            output:
+              `[Duplicate tool call blocked — this exact call already ran ${count} times and its result is in the conversation above. ` +
+              `It was NOT executed again. Do not repeat it; act on the result or change approach.]`,
+          };
+        }
+        return {
+          ...cached,
+          images: undefined,
+          output: `${cached.output}\n\n[Note: this exact tool call already ran earlier this turn and its result is shown above. It was NOT run again (duplicate #${count}). Do not repeat it — use the result and continue with the next step or answer.]`,
+        };
+      };
 
       while (!abortCtrl.signal.aborted) {
         // Keep the provider conversation inside the model's context window:
@@ -3573,18 +3595,39 @@ MCP call rules:
         };
         agentHistory.push(assistantEntry);
 
-        const calls: { call: ToolCall; native: boolean; key: string }[] = [];
+        let calls: { call: ToolCall; native: boolean; key: string }[] = [];
         const seenKeys = new Set<string>();
         for (const { call, native } of [
           ...(agentic ? round.nativeCalls.map((c) => ({ call: c, native: true })) : []),
           ...(agentic ? parseToolCalls(raw).map((c) => ({ call: c, native: false })) : []),
         ]) {
           if (!isToolName(call.name) && !call.name.startsWith("mcp_")) continue;
-          const key = `${call.name}:${JSON.stringify(call.arguments)}`;
+          // Normalize before hashing/executing: alias fields, string numbers
+          // and "./a.ts" vs absolute paths must collapse to one identity so
+          // duplicate guards and the cache catch them reliably.
+          const normalizedArgs = normalizeToolArgs(call.name, { ...call.arguments });
+          if (call.name === "web_search" && !String(normalizedArgs.query ?? "").trim()) {
+            normalizedArgs.query = trimmed;
+          } else if (call.name === "search_files" && !String(normalizedArgs.pattern ?? "").trim()) {
+            normalizedArgs.pattern = trimmed;
+          }
+          const normalizedCall: ToolCall = { ...call, arguments: normalizedArgs };
+          const key = toolCallSignature(call.name, normalizedArgs, rootAtSend);
           if (seenKeys.has(key)) continue;
           seenKeys.add(key);
-          calls.push({ call, native, key });
+          calls.push({ call: normalizedCall, native, key });
         }
+        // Collapse overlapping read_file_range calls in this batch into one
+        // wider read (2568-2605 + 2565-2620 → 2565-2620). Cross-round repeats
+        // are handled by the range-coverage guard in executeTool.
+        calls = mergeOverlappingReadRanges(
+          calls.map(({ call, native }) => ({ ...call, __native: native })),
+          rootAtSend,
+        ).map(({ __native, ...call }) => ({
+          call: call as ToolCall,
+          native: __native as boolean,
+          key: toolCallSignature(call.name, call.arguments, rootAtSend),
+        }));
         if (calls.length > 0) {
           turnTranscript.push(stripTranscriptImages(assistantEntry));
         }
@@ -3664,9 +3707,9 @@ MCP call rules:
 
         const activityIds = new Map<string, string>();
         const responseMessageIndex = messages.length + 1;
-        const planned: AgenticActivityType[] = calls.map(({ call }) => {
+        const planned: AgenticActivityType[] = calls.map(({ call, key }) => {
           const id = activityId();
-          activityIds.set(`${call.name}:${JSON.stringify(call.arguments)}`, id);
+          activityIds.set(key, id);
           return { id, tool: call.name, args: call.arguments, status: "pending", messageIndex: responseMessageIndex };
         });
         setActivities((prev) => [...prev, ...planned]);
@@ -3946,9 +3989,15 @@ MCP call rules:
               let result: { ok: boolean; output: string; data?: unknown; images?: string[] };
               if (cached) {
                 duplicateKeys.add(key);
-                result = duplicateResult(cached);
+                result = duplicateResult(key, cached);
               } else {
                 result = await runToolCall(call);
+                // A cross-turn cache hit (executeTool's stat-validated cache)
+                // is still a repeat: note it so the model moves on.
+                if ((result as { cached?: boolean }).cached) {
+                  duplicateKeys.add(key);
+                  result = duplicateResult(key, result);
+                }
                 toolResultCache.set(key, result);
                 ranTools++;
               }
@@ -3984,7 +4033,7 @@ MCP call rules:
           const cachedCall = toolResultCache.get(key);
           if (cachedCall) {
             duplicateKeys.add(key);
-            const result = duplicateResult(cachedCall);
+            const result = duplicateResult(key, cachedCall);
             resultsByKey.set(key, result);
             patchActivity(
               id,
@@ -4066,7 +4115,7 @@ MCP call rules:
           const cachedCall = toolResultCache.get(key);
           if (cachedCall) {
             duplicateKeys.add(key);
-            const result = duplicateResult(cachedCall);
+            const result = duplicateResult(key, cachedCall);
             resultsByKey.set(key, result);
             patchActivity(
               id,
@@ -4194,7 +4243,7 @@ MCP call rules:
         // succeeds despite many failures.
         for (const [key, r] of resultsByKey) {
           if (duplicateKeys.has(key)) continue;
-          const tool = key.slice(0, key.indexOf(":"));
+          const tool = key.split("|", 1)[0];
           if (r.ok) {
             totalSuccesses++;
             toolFailCounts.delete(tool);
@@ -4217,8 +4266,19 @@ MCP call rules:
         // Repeated-call handling: the model re-emitted calls whose results
         // are already in context. Serving them from cache keeps the turn
         // alive; explicitly steer the model to move on instead of erroring.
-        const allDuplicates =
-          calls.length > 0 && calls.every(({ key }) => duplicateKeys.has(key));
+        const duplicatedCalls = calls.filter(({ key }) => duplicateKeys.has(key));
+        const allDuplicates = calls.length > 0 && duplicatedCalls.length === calls.length;
+        if (duplicatedCalls.length > 0 && !allDuplicates) {
+          // Catch repeats even when they are mixed with new calls (the old
+          // all-duplicate-only guard let one repeated read run 13 times).
+          const names = duplicatedCalls
+            .map(({ call, key }) => `${call.name} (repeat #${duplicateCallCounts.get(key) ?? 1})`)
+            .join(", ");
+          agentHistory.push({
+            role: "user",
+            content: `These calls were already completed and were NOT run again: ${names}. Their results are above — do not repeat them. Take the next step or answer with what you have.`,
+          });
+        }
         if (allDuplicates) {
           duplicateRounds++;
           dryRounds = 0;
@@ -4643,8 +4703,9 @@ const handleAnimationComplete = () => {
               >
                 <IoMenu size={15} />
               </button> */}
-             
+
               <div className="flex items-center gap-1 rounded bg-(--fill-1) px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-(--fill-2)">
+
                 <button
                   type="button"
                   onClick = {openWorkspaceFolder}
@@ -4734,7 +4795,6 @@ const handleAnimationComplete = () => {
                 title="Open the live view of the agents' virtual desktops in its own window"
                 className="flex shrink-0 items-center gap-1 rounded bg-(--fill-1) px-2 py-2 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
               >
-                <IoDesktopOutline size={12} />
                 VNC
               </button>
               <button
@@ -4745,6 +4805,11 @@ const handleAnimationComplete = () => {
               >
                 IDE
               </button>
+               {!historySidebarOpen && (
+                <button type = "button" onClick = {()=>setHistorySidebarOpen(true)}
+                className = "hover:bg-(--fill-2)">
+                  <BiDockRight size = {19}/></button>
+               )}
               {activeEditorPath && (
                 <div className="flex items-center gap-1 rounded border border-(--border) bg-(--fill-1) px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                   <span>

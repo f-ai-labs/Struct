@@ -52,7 +52,7 @@ export default function PROM({ isOpen, onClose }: PromotProps) {
           chromaticAberration={0}
           mouseReact
           pageLoadAnimation
-          pause={false}
+          pause={true}
           lightMode={false}
         />
       </div>

@@ -20,7 +20,7 @@ import "@xterm/xterm/css/xterm.css";
 import type { IconType } from "react-icons";
 import { BiDockBottom, BiDockLeft, BiDockRight, BiDockTop, } from "react-icons/bi";
 import { IoIosGitNetwork } from "react-icons/io";
-import { VscNewFolder } from "react-icons/vsc";
+import { VscArrowDown, VscArrowUp, VscFiles, VscGitBranch, VscNewFolder, VscSourceControl } from "react-icons/vsc";
 import { FaFileCirclePlus } from "react-icons/fa6";
 // import ScrambledText from "../src/component/ScrambledText";
 import {
@@ -57,6 +57,8 @@ import {
 } from "react-icons/si";
 import structIcon from "./assets/images/icon.png";
 import { pickFiles } from "./lib/attachments";
+import GitPanel from "./GitPanel";
+import { gitBranchLabel, type GitStatus } from "./git";
 
 self.MonacoEnvironment = {
   getWorker(_workerId, label) {
@@ -226,6 +228,9 @@ export default function IdeWindow() {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(256);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [sidebarView, setSidebarView] = useState<"explorer" | "scm">("explorer");
+  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
+  const [gitRefreshKey, setGitRefreshKey] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<string[]>([]);
   const [showTerminal, setShowTerminal] = useState<boolean>(false);
@@ -241,8 +246,6 @@ export default function IdeWindow() {
   const fitAddonRef = useRef<FitAddon | null>(null);
   const [creatingItem, setCreatingItem] = useState<{ type: "file" | "folder"; parentPath: string } | null>(null);
   const [newItemName, setNewItemName] = useState<string>("");
-  //fix coming
-  const [saving, setSaving] = useState(false);
   const [recentClosed, setRecentClosed] = useState<string[]>([]);
 
   const activePathRef = useRef<string | null>(null);
@@ -284,6 +287,8 @@ export default function IdeWindow() {
         setTerminalCwd(folder);
         setSearchQuery("");
         setSearchResults([]);
+        setGitStatus(null);
+        setGitRefreshKey((k) => k + 1);
         await listDir(folder);
         setRoot(folder);
       } catch (e) {
@@ -329,14 +334,12 @@ export default function IdeWindow() {
     async (path: string) => {
       const model = modelsRef.current.get(path);
       if (!model) return;
-      setSaving(true);
       try {
         await invoke("fs_write_file", { path, content: model.getValue() });
         setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, dirty: false } : t)));
+        setGitRefreshKey((k) => k + 1);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        setSaving(false);
       }
     },
     [invoke],
@@ -403,6 +406,7 @@ export default function IdeWindow() {
     setTerminalCwd("");
     setSearchQuery("");
     setSearchResults([]);
+    setGitStatus(null);
     for (const model of modelsRef.current.values()) {
       model.dispose();
     }
@@ -451,6 +455,7 @@ export default function IdeWindow() {
       await listDir(parent);
       setCreatingItem(null);
       setNewItemName("");
+      setGitRefreshKey((k) => k + 1);
       if (creatingItem.type === "file") await openFile(fullPath);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -632,7 +637,9 @@ export default function IdeWindow() {
       items: [
         { label: "Toggle terminal", action: () => { setShowTerminal((v) => !v); setOpenMenu(null); } },
         { label: "Toggle sidebar", action: () => { setSidebarCollapsed((v) => !v); setOpenMenu(null); } },
-        { label: "Refresh files", action: () => { setOpenMenu(null); void refreshTree(); }, disabled: !root },
+        { label: "Show Explorer", action: () => { setSidebarView("explorer"); setSidebarCollapsed(false); setOpenMenu(null); } },
+        { label: "Show Source Control", action: () => { setSidebarView("scm"); setSidebarCollapsed(false); setOpenMenu(null); }, shortcut: "Ctrl+Shift+G" },
+        { label: "Refresh files", action: () => { setOpenMenu(null); void refreshTree(); setGitRefreshKey((k) => k + 1); }, disabled: !root },
       ],
     },
   ], [activePath, closeTab, pickFolder, recentClosed.length, refreshTree, reopenLastClosed, root, saveFile]);
@@ -725,6 +732,19 @@ export default function IdeWindow() {
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
   }, [openMenu]);
+
+  // VS Code-style Source Control shortcut (Ctrl/Cmd+Shift+G).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setSidebarView((view) => (view === "scm" ? "explorer" : "scm"));
+        setSidebarCollapsed(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const renderDir = (dir: string, depth: number): React.ReactNode => {
     const entries = entriesByDir.get(dir);
@@ -900,10 +920,23 @@ export default function IdeWindow() {
               className="flex shrink-0 flex-col overflow-hidden bg-(--fill-2) rounded-lg py-1 px-3"
               style={{ width: sidebarWidth, minWidth: 180, maxWidth: 600 }}
             >
+              <div
+                className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                style={{ display: sidebarView === "explorer" ? "flex" : "none" }}
+              >
               <div className="flex shrink-0 items-center gap-1 px-2 py-1.5" >
                 <span className="min-w-0 flex-1 truncate text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   {root ? basename(root): "Explorer"}
                 </span>
+                <button
+                  type="button"
+                  disabled={!root}
+                  onClick={() => setSidebarView("scm")}
+                  className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] disabled:opacity-35"
+                  title="Show Source Control"
+                >
+                  <VscSourceControl size={17} />
+                </button>
                 <button
                   type="button"
                   disabled={!root}
@@ -1026,6 +1059,23 @@ export default function IdeWindow() {
                   <IoTerminalOutline size={12} /> Terminal
                 </button>
               </div> */}
+              </div>
+              <div
+                className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                style={{ display: sidebarView === "scm" ? "flex" : "none" }}
+              >
+                <GitPanel
+                  root={root}
+                  refreshKey={gitRefreshKey}
+                  onOpenFile={(path) => void openFile(path)}
+                  onStatusChange={setGitStatus}
+                  onShowExplorer={() => setSidebarView("explorer")}
+                  onChanged={() => {
+                    setGitRefreshKey((k) => k + 1);
+                    void refreshTree();
+                  }}
+                />
+              </div>
             </aside>
 
             {/* Resize handle */}
@@ -1074,13 +1124,25 @@ export default function IdeWindow() {
             >
               <IoFolderOpenOutline size={20} />
             </button>
-            <button 
-            type = "button"
-              className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
-            
+            <button
+              type="button"
+              onClick={() => { setSidebarView("scm"); setSidebarCollapsed(false); }}
+              className={`rounded p-1 transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] ${
+                sidebarView === "scm" ? "text-(--accent)" : "text-[var(--text-secondary)]"
+              }`}
+              title="Source Control"
             >
-              <IoIosGitNetwork size = {21} />
-
+              <IoIosGitNetwork size={21} />
+            </button>
+            <button
+              type="button"
+              onClick={() => { setSidebarView("explorer"); setSidebarCollapsed(false); }}
+              className={`rounded p-1 transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)] ${
+                sidebarView === "explorer" ? "text-(--accent)" : "text-[var(--text-secondary)]"
+              }`}
+              title="Explorer"
+            >
+              <VscFiles size={19} />
             </button>
             <button
               className="rounded p-1 text-[var(--text-secondary)] transition-colors hover:bg-(--fill-2) hover:text-[var(--text-primary)]"
@@ -1247,6 +1309,29 @@ export default function IdeWindow() {
           {activeTab ? `${activeTab.name}${activeTab.dirty ? " • unsaved" : ""}` : root ? basename(root) : ""}
         </span>
         <div className="flex shrink-0 items-center gap-3">
+          {root && gitStatus?.isRepo && (
+            <button
+              type="button"
+              onClick={() => { setSidebarView("scm"); setSidebarCollapsed(false); }}
+              className="flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-white/15"
+              title="Show Source Control"
+            >
+              <VscGitBranch size={12} />
+              <span>{gitBranchLabel(gitStatus)}</span>
+              {gitStatus.ahead > 0 && (
+                <span className="flex items-center">
+                  <VscArrowUp size={10} />
+                  {gitStatus.ahead}
+                </span>
+              )}
+              {gitStatus.behind > 0 && (
+                <span className="flex items-center">
+                  <VscArrowDown size={10} />
+                  {gitStatus.behind}
+                </span>
+              )}
+            </button>
+          )}
           {activePath && <span>Ln {cursor.line}, Col {cursor.column}</span>}
           {activePath && <span>{langFor(activePath)}</span>}
           <span>{root && entriesByDir.get(root) ? `${entriesByDir.get(root)!.length} items` : "0 items"}</span>

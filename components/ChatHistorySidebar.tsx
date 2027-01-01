@@ -150,6 +150,17 @@ export default function ChatHistorySidebar({
   pinnedPaths,
 }: Props) {
   const [query, setQuery] = useState("");
+  // Defer the promo's WebGL canvas until after the sidebar has opened, so
+  // toggling history never hitches on shader/context setup.
+  const [promVisible, setPromVisible] = useState(false);
+  useEffect(() => {
+    if (!isOpen || !isPROMOpen) {
+      setPromVisible(false);
+      return;
+    }
+    const id = window.setTimeout(() => setPromVisible(true), 400);
+    return () => window.clearTimeout(id);
+  }, [isOpen, isPROMOpen]);
 
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -291,7 +302,7 @@ export default function ChatHistorySidebar({
     </nav>
     {isOpen && <button onClick={onClose} className="absolute inset-y-0 left-14 z-30 bg-black/30 xl:hidden" style={{ right: 0 }} />}
     <aside
-      className={`glass-panel shrink-0 overflow-hidden transition-[width] duration-150 ease-out ${
+      className={`glass-panel shrink-0 overflow-hidden ${
         isOpen ? "w-[var(--history-sidebar-width,320px)] max-xl:absolute max-xl:inset-y-0 max-xl:left-14 max-xl:z-40 max-xl:max-w-[calc(100vw-7rem)]" : "w-0"
       }`}
     >
@@ -380,7 +391,7 @@ export default function ChatHistorySidebar({
             </button> */}
           </div>
             <div className="mb-3 px-2">
-              <PROM isOpen={isPROMOpen} onClose={() => onPROMClose?.()} />
+              <PROM isOpen={promVisible} onClose={() => onPROMClose?.()} />
             </div>
             <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
               <span>Projects</span>

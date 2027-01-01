@@ -4,7 +4,8 @@
  */
 
 import { invoke } from "./native";
-// import { invalidateProjectMap } from "./projectIndex";
+import { findInProjectMap, invalidateProjectMap } from "./projectIndex";
+import { formatGitStatus, getGitStatus, gitAction } from "./git";
 import type { ToolCategoryId } from "./types";
 import { gmailRead, gmailSearch, gmailSend } from "./gmail";
 import {
@@ -46,6 +47,7 @@ export type ToolName =
   | "create_dir"
   | "list_dir"
   | "search_files"
+  | "find_symbol"
   | "rename"
   | "copy_file"
   | "file_info"
@@ -66,6 +68,17 @@ export type ToolName =
   | "git_status"
   | "git_diff"
   | "git_commit"
+  | "git_stage"
+  | "git_unstage"
+  | "git_discard"
+  | "git_fetch"
+  | "git_pull"
+  | "git_push"
+  | "git_publish"
+  | "git_sync"
+  | "git_branch"
+  | "git_remote"
+  | "git_init"
   | "spawn_agents"
   | "get_open_files"
   | "read_active_file"
@@ -115,6 +128,8 @@ export interface ToolResult {
   data?: unknown; // Structured data for professional UI rendering (e.g., FsEntry[])
   /** Images (data URLs) to replay to vision-capable models with this result. */
   images?: string[];
+  /** True when served from the stat-validated cross-turn cache (not re-executed). */
+  cached?: boolean;
 }
 
 /**
@@ -184,6 +199,17 @@ const DESTRUCTIVE: ToolName[] = [
   "spawn_agents",
   "http_request",
   "git_commit",
+  "git_stage",
+  "git_unstage",
+  "git_discard",
+  "git_fetch",
+  "git_pull",
+  "git_push",
+  "git_publish",
+  "git_sync",
+  "git_branch",
+  "git_remote",
+  "git_init",
   "gmail_send",
   "spotify_playback",
   "spotify_queue",
@@ -207,6 +233,7 @@ const FILE_READ_TOOLS = new Set([
   "read_file_range",
   "list_dir",
   "search_files",
+  "find_symbol",
   "file_info",
   "get_open_files",
   "read_active_file",
@@ -226,6 +253,17 @@ const FILE_WRITE_TOOLS = new Set([
   "rename",
   "copy_file",
   "git_commit",
+  "git_stage",
+  "git_unstage",
+  "git_discard",
+  "git_fetch",
+  "git_pull",
+  "git_push",
+  "git_publish",
+  "git_sync",
+  "git_branch",
+  "git_remote",
+  "git_init",
 ]);
 const DESKTOP_TOOLS = new Set([
   "computer_info",
@@ -292,6 +330,7 @@ const TOOL_NAME_SET = new Set<string>([
   "create_dir",
   "list_dir",
   "search_files",
+  "find_symbol",
   "rename",
   "copy_file",
   "file_info",
@@ -313,6 +352,17 @@ const TOOL_NAME_SET = new Set<string>([
   "git_status",
   "git_diff",
   "git_commit",
+  "git_stage",
+  "git_unstage",
+  "git_discard",
+  "git_fetch",
+  "git_pull",
+  "git_push",
+  "git_publish",
+  "git_sync",
+  "git_branch",
+  "git_remote",
+  "git_init",
   "get_open_files",
   "read_active_file",
   "ask_user",
@@ -476,6 +526,17 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
     description: "List files and folders in a directory.",
     parameters: { type: "object", properties: { path: pathProp }, required: ["path"] },
   },
+  find_symbol: {
+    description: "Navigate a (possibly large) repo by symbol or file name using the cached project map — returns matching files and their top-level symbols WITHOUT reading any file bodies. Use this FIRST to orient ('where is X defined / which file handles Y'), then read_file_range only the hits. Falls back to a search_files hint when the map has no match.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Symbol name (exact or substring), file name, or path fragment to look up." },
+        path: { ...pathProp, description: "Workspace root to search (defaults to the open workspace)." },
+      },
+      required: ["query"],
+    },
+  },
   search_files: {
     description: "Recursively search for pattern in file paths, or file contents when content=true. Prefer a specific pattern and do not repeat identical searches — use the results you already have.",
     parameters: {
@@ -538,6 +599,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
       type: "object",
       properties: {
         staged: { type: "boolean", description: "Show staged changes instead (default false)." },
+        path: { type: "string", description: "Optional workspace-relative file path to diff." },
       },
       required: [],
     },
@@ -551,6 +613,99 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, { description: string; paramete
       },
       required: ["message"],
     },
+  },
+  git_stage: {
+    description: "Stage git changes in the workspace (all changes, or the given paths).",
+    parameters: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Workspace-relative paths to stage. Omit to stage everything.",
+        },
+      },
+      required: [],
+    },
+  },
+  git_unstage: {
+    description: "Unstage git changes in the workspace (all staged changes, or the given paths).",
+    parameters: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Workspace-relative paths to unstage. Omit to unstage everything.",
+        },
+      },
+      required: [],
+    },
+  },
+  git_discard: {
+    description: "Discard uncommitted working-tree changes for the given workspace paths.",
+    parameters: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Workspace-relative paths whose changes should be discarded.",
+        },
+      },
+      required: ["paths"],
+    },
+  },
+  git_fetch: {
+    description: "Fetch updates from all git remotes without changing the working tree.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  git_pull: {
+    description: "Pull the current branch from its upstream remote (fast-forward/merge with --no-edit).",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  git_push: {
+    description: "Push the current branch to its upstream remote (publishes the branch if no upstream is set).",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  git_publish: {
+    description: "Publish the current branch by pushing it to a remote with upstream tracking (-u).",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  git_sync: {
+    description: "Sync the current branch: pull from upstream, then push local commits.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  git_branch: {
+    description: "List, create, switch to, or delete a git branch in the workspace.",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["list", "create", "switch", "delete"],
+          description: "Branch operation (default list).",
+        },
+        name: { type: "string", description: "Branch name (required for create/switch/delete)." },
+      },
+      required: [],
+    },
+  },
+  git_remote: {
+    description: "List git remotes or add a new remote.",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["list", "add"], description: "Remote operation (default list)." },
+        name: { type: "string", description: "Remote name (for add), e.g. origin." },
+        url: { type: "string", description: "Remote URL (for add)." },
+      },
+      required: [],
+    },
+  },
+  git_init: {
+    description: "Initialize a new git repository in the open workspace.",
+    parameters: { type: "object", properties: {}, required: [] },
   },
   http_request: {
     description:
@@ -2244,61 +2399,108 @@ async function executeToolUncached(
           output: `Replaced lines ${startL}-${endL} of ${total} in ${target}${clampNote} — verified on disk (${nextLines.length} lines).`,
         };
       }
-      case "git_status":
-      case "git_diff":
+      case "git_status": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const status = await getGitStatus(workspaceRoot);
+        return { ok: status.isRepo, output: formatGitStatus(status) };
+      }
+      case "git_diff": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const paths = typeof args.path === "string" && args.path.trim() ? [args.path.trim()] : undefined;
+        const r = await gitAction(workspaceRoot, "diff", {
+          staged: args.staged === true,
+          ...(paths ? { path: paths[0] } : {}),
+        });
+        const MAX_DIFF = 12000;
+        const out = (r.output || "").trim();
+        return {
+          ok: r.ok,
+          output: r.ok
+            ? out.length <= MAX_DIFF
+              ? out || "(no changes)"
+              : `${out.slice(0, MAX_DIFF)}\n... [${out.length - MAX_DIFF} chars truncated]`
+            : `git diff failed:\n${out.slice(0, 4000)}`,
+        };
+      }
       case "git_commit": {
         if (!workspaceRoot) {
           return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
         }
-        const runGit = async (command: string, timeoutSecs = 60) =>
-          invoke<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }>(
-            "run_command",
-            { command, cwd: workspaceRoot, timeoutSecs }
-          );
-        if (name === "git_status") {
-          const r = await runGit("git status --porcelain=v1 -b", 30);
-          return {
-            ok: r.exitCode === 0,
-            output:
-              r.exitCode === 0
-                ? r.stdout.trim() || "(clean working tree — no changes)"
-                : `git status failed:\n${(r.stderr || r.stdout).slice(0, 4000)}`,
-          };
-        }
-        if (name === "git_diff") {
-          const r = await runGit(args.staged === true ? "git diff --cached" : "git diff", 60);
-          const out = `${r.stdout}\n${r.stderr}`.trim();
-          const MAX_DIFF = 12000;
-          return {
-            ok: r.exitCode === 0,
-            output:
-              r.exitCode === 0
-                ? out.length <= MAX_DIFF
-                  ? out || "(no changes)"
-                  : `${out.slice(0, MAX_DIFF)}\n... [${out.length - MAX_DIFF} chars truncated]`
-                : `git diff failed:\n${out.slice(0, 4000)}`,
-          };
-        }
-        // git_commit
         const message = String(args.message ?? "").trim();
         if (!message) {
           return { ok: false, output: "git_commit requires a non-empty commit message." };
         }
-        const add = await runGit("git add -A", 60);
-        if (add.exitCode !== 0) {
-          return {
-            ok: false,
-            output: `git add -A failed:\n${(add.stderr || add.stdout).slice(0, 4000)}`,
-          };
-        }
-        const commit = await runGit(`git commit -m ${shQuote(message)}`, 60);
+        const r = await gitAction(workspaceRoot, "commit", { message, stageAll: true });
         return {
-          ok: commit.exitCode === 0,
-          output:
-            commit.exitCode === 0
-              ? (commit.stdout || "Committed.").trim()
-              : `git commit failed:\n${(commit.stderr || commit.stdout).slice(0, 4000)}`,
+          ok: r.ok,
+          output: r.ok ? (r.output || "Committed.").trim() : `git commit failed:\n${r.output.slice(0, 4000)}`,
         };
+      }
+      case "git_stage":
+      case "git_unstage":
+      case "git_discard": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const action = name === "git_stage" ? "stage" : name === "git_unstage" ? "unstage" : "discard";
+        if (action === "discard") {
+          const paths = Array.isArray(args.paths)
+            ? args.paths.map((p) => String(p))
+            : typeof args.paths === "string" && args.paths.trim()
+              ? [args.paths]
+              : [];
+          if (paths.length === 0) {
+            return { ok: false, output: "git_discard requires at least one path." };
+          }
+          const r = await gitAction(workspaceRoot, action, { paths });
+          return { ok: r.ok, output: r.output };
+        }
+        const r = await gitAction(workspaceRoot, action, { paths: args.paths });
+        return { ok: r.ok, output: r.output };
+      }
+      case "git_fetch":
+      case "git_pull":
+      case "git_push":
+      case "git_publish":
+      case "git_sync": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const action = name.slice("git_".length);
+        const r = await gitAction(workspaceRoot, action);
+        return { ok: r.ok, output: r.output };
+      }
+      case "git_branch": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const r = await gitAction(workspaceRoot, "branch", {
+          mode: typeof args.mode === "string" && args.mode ? args.mode : "list",
+          name: typeof args.name === "string" ? args.name : undefined,
+        });
+        return { ok: r.ok, output: r.output };
+      }
+      case "git_remote": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const r = await gitAction(workspaceRoot, "remote", {
+          mode: typeof args.mode === "string" && args.mode ? args.mode : "list",
+          name: typeof args.name === "string" ? args.name : undefined,
+          url: typeof args.url === "string" ? args.url : undefined,
+        });
+        return { ok: r.ok, output: r.output };
+      }
+      case "git_init": {
+        if (!workspaceRoot) {
+          return { ok: false, output: "No workspace folder is open, so git tools are unavailable." };
+        }
+        const r = await gitAction(workspaceRoot, "init");
+        return { ok: r.ok, output: r.output };
       }
       case "http_request": {
         const method = String(args.method ?? "GET").toUpperCase();
@@ -2383,6 +2585,21 @@ async function executeToolUncached(
           output: lines.length > 0 ? lines.join("\n") : "(empty directory)",
           data: entries,
         };
+      }
+      case "find_symbol": {
+        const query = String(args.query ?? "").trim();
+        if (!query) return { ok: false, output: "find_symbol requires a non-empty query (a symbol name, file name, or path fragment)." };
+        const rootRaw = typeof args.path === "string" && args.path.trim() ? String(args.path) : workspaceRoot;
+        if (!rootRaw) {
+          return {
+            ok: false,
+            output:
+              "No workspace is open, so there is no project map to search. Ask the user to open the project folder, or pass find_symbol an explicit path to the repo root.",
+          };
+        }
+        const root = resolveFsPath(rootRaw, workspaceRoot);
+        const output = await findInProjectMap(root, query);
+        return { ok: true, output };
       }
       case "search_files": {
         const runSearch = (dir: string) =>
@@ -3841,9 +4058,172 @@ interface ToolCacheEntry {
 const toolCache = new Map<string, ToolCacheEntry>();
 const toolInflight = new Map<string, Promise<ToolResult>>();
 
+/* ── Read-range coverage ──────────────────────────────────────────────────── */
+/**
+ * Which lines of each file have already been read this session (and their
+ * text), so overlapping `read_file_range` calls — the classic weak-model
+ * loop of nudging start/end by a few lines (2568-2605 → 2565-2620 →
+ * 2568-2600…) — never re-read lines already in context. A fully-covered
+ * request is answered from memory; a partially-covered one fetches only the
+ * unread sub-ranges. Cleared with the tool cache on any mutation, and each
+ * file's coverage is stat-validated before reuse like cached results.
+ */
+interface CoverageSlice {
+  start: number;
+  end: number;
+  lines: string[];
+}
+interface CoverageEntry {
+  slices: CoverageSlice[];
+  validation?: ToolCacheValidation | null;
+}
+const readCoverage = new Map<string, CoverageEntry>();
+const COVERAGE_MAX_FILES = 64;
+
+export function coverageKeyFor(path: string, workspaceRoot?: string | null): string {
+  return normalizeIdentityPath(resolveFsPath(String(path).trim(), workspaceRoot));
+}
+
+/** Merge overlapping/adjacent ranges into a sorted, disjoint list. */
+export function mergeCoveredRanges(
+  ranges: Array<{ start: number; end: number }>,
+): Array<{ start: number; end: number }> {
+  const sorted = ranges
+    .filter((r) => Number.isFinite(r.start) && r.end >= r.start)
+    .sort((a, b) => a.start - b.start);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end + 1) last.end = Math.max(last.end, r.end);
+    else merged.push({ ...r });
+  }
+  return merged;
+}
+
+/** Sub-ranges of [start, end] (end may be Infinity) not covered by `ranges`. */
+export function getUncoveredRanges(
+  ranges: Array<{ start: number; end: number }>,
+  start: number,
+  end: number,
+): Array<{ start: number; end: number }> {
+  const uncovered: Array<{ start: number; end: number }> = [];
+  let cursor = start;
+  for (const r of mergeCoveredRanges(ranges)) {
+    if (r.end < cursor) continue;
+    if (r.start > cursor) uncovered.push({ start: cursor, end: Math.min(r.start - 1, end) });
+    cursor = Math.max(cursor, r.end + 1);
+    if (cursor > end) return uncovered;
+  }
+  if (cursor <= end) uncovered.push({ start: cursor, end });
+  return uncovered.filter((r) => r.start <= r.end);
+}
+
+/**
+ * Merge same-round `read_file_range` calls whose ranges overlap (or touch)
+ * for the same file into one wider call, so a parallel batch never reads
+ * 2568-2605, 2565-2620 and 2568-2600 side by side. Non-overlapping ranges
+ * and all other tools pass through untouched, order preserved.
+ */
+export function mergeOverlappingReadRanges<
+  T extends { name: string; arguments: Record<string, unknown> },
+>(calls: T[], workspaceRoot?: string | null): T[] {
+  const out: T[] = [];
+  const groupIndex = new Map<string, number>();
+  for (const c of calls) {
+    if (c.name !== "read_file_range" || typeof c.arguments.path !== "string") {
+      out.push(c);
+      continue;
+    }
+    const startRaw = Number(c.arguments.start_line ?? 1);
+    const endRaw = Number(c.arguments.end_line ?? 0);
+    if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) {
+      out.push(c);
+      continue;
+    }
+    const end = endRaw === 0 ? Infinity : endRaw;
+    const gk = coverageKeyFor(c.arguments.path, workspaceRoot);
+    const idx = groupIndex.get(gk);
+    if (idx !== undefined) {
+      const prev = out[idx];
+      const ps = Number(prev.arguments.start_line ?? 1);
+      const peRaw = Number(prev.arguments.end_line ?? 0);
+      const pe = peRaw === 0 ? Infinity : peRaw;
+      if (startRaw <= pe + 1 && ps <= end + 1) {
+        prev.arguments = {
+          ...prev.arguments,
+          start_line: Math.min(ps, startRaw),
+          end_line: pe === Infinity || end === Infinity ? 0 : Math.max(pe, end),
+        };
+        continue;
+      }
+    }
+    groupIndex.set(gk, out.length);
+    out.push({ ...c, arguments: { ...c.arguments, start_line: startRaw, end_line: endRaw } });
+  }
+  return out;
+}
+
+function recordReadCoverage(
+  key: string,
+  start: number,
+  end: number,
+  lines: string[],
+  validation?: ToolCacheValidation | null,
+): void {
+  if (!key || lines.length === 0 || end < start) return;
+  let entry = readCoverage.get(key);
+  if (!entry) {
+    if (readCoverage.size >= COVERAGE_MAX_FILES) {
+      const oldest = readCoverage.keys().next().value;
+      if (oldest !== undefined) readCoverage.delete(oldest);
+    }
+    entry = { slices: [] };
+    readCoverage.set(key, entry);
+  }
+  if (validation) entry.validation = validation;
+  // Merge per line (new text wins where ranges overlap), then regroup into
+  // contiguous slices. This keeps the untouched head/tail of any slice the
+  // new range partially overlaps instead of dropping it.
+  const byLine = new Map<number, string>();
+  for (const s of entry.slices) {
+    for (let i = 0; i < s.lines.length; i++) byLine.set(s.start + i, s.lines[i]);
+  }
+  for (let i = 0; i < lines.length; i++) byLine.set(start + i, lines[i]);
+  const lineNumbers = [...byLine.keys()].sort((a, b) => a - b);
+  const merged: CoverageSlice[] = [];
+  for (const ln of lineNumbers) {
+    const last = merged[merged.length - 1];
+    if (last && ln === last.end + 1) {
+      last.end = ln;
+      last.lines.push(byLine.get(ln) ?? "");
+    } else {
+      merged.push({ start: ln, end: ln, lines: [byLine.get(ln) ?? ""] });
+    }
+  }
+  entry.slices = merged;
+}
+
+/** Reconstruct text for [start, end] from recorded slices; undefined if any line is missing. */
+function extractCoveredText(key: string, start: number, end: number): string | null {
+  const entry = readCoverage.get(key);
+  if (!entry) return null;
+  const byLine = new Map<number, string>();
+  for (const s of entry.slices) {
+    for (let i = 0; i < s.lines.length; i++) byLine.set(s.start + i, s.lines[i]);
+  }
+  const lines: string[] = [];
+  for (let ln = start; ln <= end; ln++) {
+    const line = byLine.get(ln);
+    if (line === undefined) return null;
+    lines.push(line);
+  }
+  return lines.join("\n");
+}
+
 /** Drop every cached tool result (used when files may have changed). */
 export function clearToolCache(): void {
   toolCache.clear();
+  readCoverage.clear();
 }
 
 function cacheKeyFor(name: string, args: Record<string, unknown>, workspaceRoot?: string | null): string {
@@ -3958,11 +4338,88 @@ export async function executeTool(
   const mutates = isDestructive(name) || name.startsWith("mcp_");
   const key = cacheKeyFor(name, args, workspaceRoot);
 
+  // Range-coverage guard: lines already read this session are never re-read.
+  // Fully-covered ranges are served from memory; partially-covered ones
+  // fetch only the unread sub-ranges. This kills the overlapping-nudge loop
+  // (2568-2605 → 2565-2620 → 2568-2600…) that exact-signature caching misses.
+  if (
+    name === "read_file_range" &&
+    typeof args.path === "string" &&
+    args.path.trim() &&
+    inNativeShell()
+  ) {
+    const covKey = coverageKeyFor(args.path, workspaceRoot);
+    let entry = readCoverage.get(covKey);
+    if (entry?.validation && !(await validationStillValid(entry.validation))) {
+      readCoverage.delete(covKey);
+      entry = undefined;
+    }
+    if (entry && entry.slices.length > 0) {
+      const reqStart = Number(args.start_line ?? 1);
+      const rawEnd = Number(args.end_line ?? 0);
+      const reqEnd = rawEnd === 0 ? Infinity : rawEnd;
+      const uncovered = getUncoveredRanges(entry.slices, reqStart, reqEnd);
+      if (uncovered.length === 0 && Number.isFinite(reqEnd)) {
+        const text = extractCoveredText(covKey, reqStart, reqEnd);
+        if (text !== null) {
+          return {
+            ok: true,
+            cached: true,
+            output:
+              `${text}\n[Lines ${reqStart}-${reqEnd} of ${args.path} were already read earlier and are NOT re-read. ` +
+              `Do not request this range again — work from what is above, or read only lines you have not seen.]`,
+            data: { path: args.path, startLine: reqStart, endLine: reqEnd },
+          };
+        }
+      } else if (uncovered.length > 0) {
+        const fetched: string[] = [];
+        let failed = false;
+        for (const u of uncovered) {
+          const sub = await executeToolUncached(
+            name,
+            { ...args, start_line: u.start, end_line: u.end === Infinity ? 0 : u.end },
+            workspaceRoot,
+            editor,
+            swarm,
+            desktop,
+            options?.noVision,
+          );
+          if (!sub.ok) return sub;
+          const d = sub.data as { startLine?: number; endLine?: number } | undefined;
+          const s0 = typeof d?.startLine === "number" ? d.startLine : u.start;
+          const e0 = typeof d?.endLine === "number" ? d.endLine : u.end;
+          if (!Number.isFinite(e0)) {
+            failed = true;
+            break;
+          }
+          const lines = sub.output.split("\n").slice(0, Math.max(0, e0 - s0 + 1));
+          recordReadCoverage(covKey, s0, e0, lines, entry.validation);
+          fetched.push(`${s0}-${e0}`);
+        }
+        if (!failed) {
+          const effectiveEnd =
+            reqEnd === Infinity
+              ? Math.max(...(readCoverage.get(covKey)?.slices.map((s) => s.end) ?? [reqStart]))
+              : reqEnd;
+          const text = extractCoveredText(covKey, reqStart, effectiveEnd);
+          if (text !== null) {
+            return {
+              ok: true,
+              output:
+                `[Lines ${fetched.join(", ")} of ${args.path} were newly read; the rest of ${reqStart}-${effectiveEnd} was already read earlier and is included below without re-reading.]\n${text}`,
+              data: { path: args.path, startLine: reqStart, endLine: effectiveEnd },
+            };
+          }
+        }
+      }
+    }
+  }
+
   if (useCache) {
     const hit = toolCache.get(key);
     if (hit && Date.now() - hit.at < hit.ttl) {
       const fresh = hit.validation ? await validationStillValid(hit.validation) : true;
-      if (fresh) return hit.result;
+      if (fresh) return { ...hit.result, cached: true };
       toolCache.delete(key);
     } else if (hit) {
       toolCache.delete(key);
@@ -3978,10 +4435,24 @@ export async function executeTool(
     if (useCache && result.ok) {
       const validation = await cacheValidationFor(name, args, workspaceRoot);
       rememberToolResult(key, result, validation, cacheTtlFor(name));
+      // Remember which lines were just read so overlapping future ranges
+      // can be served from memory / trimmed to the unread remainder.
+      if (inNativeShell() && typeof args.path === "string" && args.path.trim()) {
+        if (name === "read_file_range") {
+          const d = result.data as { startLine?: number; endLine?: number } | undefined;
+          if (typeof d?.startLine === "number" && typeof d?.endLine === "number") {
+            const lines = result.output.split("\n").slice(0, Math.max(0, d.endLine - d.startLine + 1));
+            recordReadCoverage(coverageKeyFor(args.path, workspaceRoot), d.startLine, d.endLine, lines, validation);
+          }
+        } else if (name === "read_file" && !result.output.startsWith("[Truncated preview")) {
+          const lines = result.output.split("\n");
+          recordReadCoverage(coverageKeyFor(args.path, workspaceRoot), 1, lines.length, lines, validation);
+        }
+      }
     }
     if (mutates) {
       clearToolCache();
-      // invalidateProjectMap(workspaceRoot);
+      if (workspaceRoot) invalidateProjectMap(workspaceRoot);
     }
     return result;
   })();
@@ -4481,6 +4952,15 @@ export function normalizeToolArgs(
   if (name === "git_commit") {
     take("message", ["msg", "commit_message", "commitMessage"], true);
   }
+  if (name === "git_stage" || name === "git_unstage" || name === "git_discard") {
+    take("paths", ["path", "files", "file", "file_path", "filePath"]);
+    if (typeof out.paths === "string") out.paths = [out.paths];
+  }
+  if (name === "git_branch" || name === "git_remote") {
+    take("mode", ["action", "op", "operation"]);
+    take("name", ["branch", "branch_name", "branchName", "remote", "remote_name", "remoteName"]);
+    take("url", ["remote_url", "remoteUrl", "link"]);
+  }
 
   // Generic schema-type coercion: numeric strings for integers/numbers and
   // true/false strings for booleans. Safe because it only touches fields the
@@ -4516,10 +4996,27 @@ export function normalizeToolArgs(
 function normalizeIdentityPath(input: string): string {
   let s = input.trim().replace(/\\/g, "/");
   if (!s) return "";
-  s = s.replace(/\/+/g, "/");
-  s = s.replace(/\/\.(?=\/|$)/g, "");
-  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) s = s.replace(/\/+$/, "");
-  return s;
+  const driveMatch = /^([A-Za-z]):\//.exec(s);
+  const unc = !driveMatch && s.startsWith("//");
+  if (!unc) s = s.replace(/\/+/g, "/");
+  const drive = driveMatch ? `${driveMatch[1].toUpperCase()}:` : "";
+  const absolute = Boolean(drive) || unc || s.startsWith("/");
+  let rest = drive ? s.slice(3) : unc ? s.slice(2) : s.replace(/^\/+/, "");
+  const parts: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!absolute) parts.push("..");
+      continue;
+    }
+    parts.push(seg);
+  }
+  rest = parts.join("/");
+  if (drive) return `${drive}/${rest}`;
+  if (unc) return `//${rest}`;
+  if (absolute) return `/${rest}`;
+  return rest;
 }
 
 function stableSerialize(value: unknown): string {
@@ -4573,10 +5070,12 @@ export function toolCallSignature(
           ? normalizeIdentityPath(resolveFsPath(workspaceRoot, null))
           : null;
     } else if (typeof value === "string") {
+      let text = value;
       if (key === "command" || key === "url" || key === "query" || key === "message" || key === "question") {
-        value = value.trim();
+        text = text.trim();
       }
-      if (name === "search_files" && key === "pattern") value = value.trim().toLowerCase();
+      if (name === "search_files" && key === "pattern") text = text.trim().toLowerCase();
+      value = text;
     }
     canonical[key] = value;
   }
@@ -4676,8 +5175,9 @@ export function validateToolArgs(
   }
   if (!isToolName(name)) return null; // MCP tools are dynamic; server validates.
   const params = TOOL_JSON_SCHEMAS[name].parameters;
-  // Empty strings are legitimate values for these two (clear a file / delete matched text).
-  const allowEmpty = new Set(["content", "replace"]);
+  // Empty strings are legitimate values for these (clear a file / delete
+  // matched text). replace_in_file's empty `search` is rejected explicitly below.
+  const allowEmpty = new Set(["content", "replace", "search"]);
   const missing = (params.required ?? []).filter((key) => {
     const v = args[key];
     return (
@@ -4882,6 +5382,7 @@ export const TOOL_LABELS: Record<ToolName, string> = {
   rename: "Rename / move",
   copy_file: "Copy file",
   file_info: "File info",
+  find_symbol: "Find symbol",
   run_command: "Run command",
   computer_info: "Describe desktop",
   computer_screenshot: "Capture screen",
@@ -4900,6 +5401,17 @@ export const TOOL_LABELS: Record<ToolName, string> = {
   git_status: "Git status",
   git_diff: "Git diff",
   git_commit: "Git commit",
+  git_stage: "Git stage",
+  git_unstage: "Git unstage",
+  git_discard: "Git discard",
+  git_fetch: "Git fetch",
+  git_pull: "Git pull",
+  git_push: "Git push",
+  git_publish: "Git publish",
+  git_sync: "Git sync",
+  git_branch: "Git branch",
+  git_remote: "Git remote",
+  git_init: "Git init",
   web_search: "Web search",
   web_fetch: "Web fetch",
   http_request: "HTTP request",
@@ -4950,6 +5462,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   rename: 'rename(path, new_path) — rename or move a file/folder.',
   copy_file: 'copy_file(path, new_path) — copy a file to a new location.',
   file_info: 'file_info(path) — get a path\'s size, type and last-modified time.',
+  find_symbol: 'find_symbol(query, path?) — navigate the cached project map by symbol or file name; returns matching files and their top-level symbols WITHOUT reading file bodies. Use this FIRST to orient (where is X defined / which file handles Y), then read_file_range only the hits.',
   run_command: 'run_command(command, cwd?, timeout_secs=120, background=false) — run a shell command and capture its output. Set background=true for long-running processes such as npm run dev; it returns after ready output or a short startup wait. Use timeout_secs for foreground builds and tests.',
   computer_info: 'computer_info() — report screen size/origin, displays, pointer position and available desktop-control capabilities. Call this before clicking.',
   computer_screenshot: 'computer_screenshot(display?, path?, max_width?, format?) — capture the screen (or one display) and return the image with a red grid labelled in REAL screen coordinates, a cyan pointer marker, and an image→screen coordinate mapping. Use it before and after UI actions to verify state. Taking a screenshot is NOT acting: when the user asks you to use the pointer, you must call computer_move/computer_click/computer_type/computer_key (or computer_sequence). Never answer "done" if you only captured a screenshot.',
@@ -4965,9 +5478,20 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   computer_key: 'computer_key(key) — press a key or shortcut such as "enter" or "ctrl+s"; asks approval. Never use window-closing shortcuts (alt+F4, ctrl+q): Struct has focus and would close itself. To close another app, target it by name with run_command.',
   computer_open_app: 'computer_open_app(app, args?) — launch a GUI application, URI or file in the user session without blocking; asks approval.',
   spawn_agents: 'spawn_agents(agents: [{role?, task, tools?}], desktop?, max_rounds?) — run independent sub-agents in parallel; each has its own context and tool loop, works on one task, and reports back. Use for decomposable work (research N topics, review N files). Sub-agents share the workspace. desktop="shared" gives them the real mouse/screen one round at a time, "none" blocks it, and "virtual" gives each agent its own isolated display (Linux/Xvfb) so they can drive apps simultaneously.',
-  git_status: 'git_status() — show the workspace git branch and changed files.',
+  git_status: 'git_status() — show the workspace git branch, upstream and changed files.',
   git_diff: 'git_diff(staged=false) — show the current (or staged) diff.',
   git_commit: 'git_commit(message) — stage all workspace changes and commit with the message.',
+  git_stage: 'git_stage(paths?) — stage all changes, or the given workspace-relative paths.',
+  git_unstage: 'git_unstage(paths?) — unstage all staged changes, or the given workspace-relative paths.',
+  git_discard: 'git_discard(paths) — discard working-tree changes for the given workspace-relative paths.',
+  git_fetch: 'git_fetch() — fetch updates from all remotes without changing the working tree.',
+  git_pull: 'git_pull() — pull the current branch from its upstream remote.',
+  git_push: 'git_push() — push the current branch to its upstream remote.',
+  git_publish: 'git_publish() — push the current branch to a remote and set upstream tracking.',
+  git_sync: 'git_sync() — pull from upstream, then push local commits.',
+  git_branch: 'git_branch(mode="list"|"create"|"switch"|"delete", name?) — list, create, switch to or delete a branch.',
+  git_remote: 'git_remote(mode="list"|"add", name?, url?) — list remotes or add a remote.',
+  git_init: 'git_init() — initialize a git repository in the workspace.',
   web_search: 'web_search(query) — search the web for real-time info or latest docs.',
   web_fetch: 'web_fetch(url) — fetch and extract text from a specific URL.',
   http_request: 'http_request(url, method?, headers?, body?) — call any HTTP API (REST, JSON) and return status + body.',
@@ -5016,6 +5540,7 @@ Do not repeat identical tool calls — use their results. Be as efficient as pos
 ## Efficiency rules (mandatory — every new chat and every round)
 - A workspace architecture map is included in the system context when a folder is open. It already lists the files and symbols: use it to go straight to the right file. Do NOT call list_dir on the workspace root and do NOT run a broad search_files just to discover the project layout again.
 - Before every tool call, check the conversation and the workspace map: if that tool with those arguments (or a range of the same file) already ran, its result is already available. Never repeat it. A repeated identical call is wasted work and is blocked/cached by the runtime.
+- Read each line range ONCE, wide enough the first time (100–200 lines is fine). The runtime tracks which lines you have already read: re-requesting an already-read range returns a short "already read" notice instead of the text, and overlapping ranges return only the unread lines. Nudging start/end by a few lines to "look closer" never works — read a wider range or move on.
 - If you read a file once, do not read the whole file again; request only a narrow, previously-unread line range if needed. A full file read already gives you every line it returned.
 - New chats in the same workspace share the same project map and verified file cache: build on those facts instead of rediscovering folders, files, or obvious symbols from scratch.
 - Batch all independent reads/searches into ONE tool block. One call per round is slow and wastes the user's time.
@@ -5046,7 +5571,10 @@ GitHub (requires GitHub connected in Plugins):
 - \`github_issues(owner, repo, state?)\` — list issues for a repository.
 - \`github_create_issue(owner, repo, title, body?)\` — create an issue (asks approval).
 Git (workspace):
-- \`git_status()\`, \`git_diff(staged?)\`, \`git_commit(message)\`
+- \`git_status()\`, \`git_diff(staged?)\`, \`git_commit(message)\` — status, diff and stage-all-and-commit.
+- \`git_stage(paths?)\`, \`git_unstage(paths?)\`, \`git_discard(paths)\` — stage/unstage specific files or revert local changes.
+- \`git_sync()\`, \`git_pull()\`, \`git_push()\`, \`git_publish()\`, \`git_fetch()\` — sync with the remote (publish sets upstream).
+- \`git_branch(mode, name?)\`, \`git_remote(mode, name?, url?)\`, \`git_init()\` — create/switch/delete branches, manage remotes, initialize a repo.
 System:
 - \`run_command(command, cwd?, timeout_secs?, background?)\` — use \`background=true\` to start a long-running process such as a website dev server without waiting for it to exit.
 - Do not run dependency installation commands as a first step or generic precaution. Use the workspace and dependencies already present; install only when the user explicitly asks, or a concrete missing-dependency error proves the project needs it.

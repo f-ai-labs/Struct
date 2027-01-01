@@ -7,10 +7,10 @@
  * change so they can verify their own edits.
  *
  * Images render on <canvas> (adjustments, rotate/flip, crop, brush, text,
- * resize) and export through the base64 native bridge. Video has no
- * <video> element (file:// playback is blocked by webSecurity); instead it
- * shows an ffmpeg filmstrip + extracted frames, with trim in/out exported
- * through ffmpeg — the same engine the media_* agent tools use.
+ * resize) and export through the base64 native bridge. Video plays inline
+ * from a base64 data URL (file:// playback is blocked by webSecurity) with
+ * an ffmpeg filmstrip + extracted frame fallback for large/unplayable files,
+ * and trim/export through ffmpeg — the same engine the media_* tools use.
  */
 //credits to reactbits.dev for the shinytext component
 import ShinyText from '../component/ShinyText';
@@ -2567,7 +2567,7 @@ export default function MediaEditor({
                 title="Drag to move the video in the stage (double-click re-centers)"
               >
               {videoSrc || frameUrl ? (
-                <div className="relative h-full max-w-full [container-type:inline-size]">
+                <div className="relative flex max-h-full max-w-full items-center justify-center">
                   {videoSrc ? (
                     <video
                       ref={videoRef}
@@ -2575,7 +2575,13 @@ export default function MediaEditor({
                       poster={frameUrl ?? undefined}
                       muted={muted}
                       playsInline
-                      preload="metadata"
+                      preload="auto"
+                      onError={() => {
+                        // Unsupported codec/corrupt stream: keep the editor
+                        // usable in extracted-frame mode instead of a black box.
+                        setVideoSrc(null);
+                        setMsg("Inline playback failed for this video — showing extracted frames (editing/export still work).");
+                      }}
                       onPlay={() => setPlaying(true)}
                       onPause={() => setPlaying(false)}
                       onLoadedMetadata={(e) => {
@@ -2589,13 +2595,17 @@ export default function MediaEditor({
                         }
                       }}
                       style={{ filter: videoCssFilter }}
-                      className="h-full w-auto max-w-full object-contain "
+                      className="block h-auto w-auto max-h-full max-w-full object-contain"
                       aria-label="Video preview"
                     />
                   ) : (
-                    <img src={frameUrl ?? undefined} alt="Current video frame" style={{ filter: videoCssFilter }} className="h-full w-auto max-w-full object-contain" />
+                    <img src={frameUrl ?? undefined} alt="Current video frame" style={{ filter: videoCssFilter }} className="block h-auto w-auto max-h-full max-w-full object-contain" />
                   )}
-                  {/* Timed overlay preview + effect preview layers (export bakes the real thing). */}
+                  {/* Timed overlay preview + effect preview layers (export bakes the real thing).
+                      This layer is the size query container (absolute inset-0 gives it a
+                      definite size); putting container-type on the wrapper itself would
+                      collapse its intrinsic width to 0 and hide the video. */}
+                  <div className="pointer-events-none absolute inset-0 z-10 [container-type:inline-size]">
                   {(vid.overlays ?? []).map((ov, i) => {
                     const st = overlayPreviewStyle(ov);
                     if (!st) return null;
@@ -2633,6 +2643,7 @@ export default function MediaEditor({
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-black" style={{ height: `${((1 - (vid.width / vid.height) / 2.35) * 50).toFixed(2)}%` }} />
                     </>
                   )}
+                  </div>
                 </div>
               ) : (
                 <div className="flex h-40 items-center justify-center rounded bg-(--fill-1) text-[11.5px] text-[var(--text-faint)]">

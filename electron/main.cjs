@@ -63,6 +63,8 @@ const mcpScan = require('./mcpScan.cjs')
 const vnc = require('./vnc.cjs')
 /* LAN pairing server for Struct Mobile (thin-client phone app). */
 const { startRemoteServer } = require('./remoteServer.cjs')
+/* Git operations for the IDE Source Control panel + git_* agent tools. */
+const { gitOp } = require('./git.cjs')
 
 /*Spotify OAuth loopback (Authorization Code + PKCE)
  * Spotify only accepts HTTPS or loopback redirect URIs, so the consent
@@ -1941,6 +1943,7 @@ async function invokeB(cmd, a) {
     return true
   }
   if (cmd === 'run_command') return runCommand(a)
+  if (cmd === 'git_op') return gitOp(a)
   if (cmd === 'auth_session_get') {
     // Shared auth storage: ONE file in the (already app-id-stabilized)
     // userData dir, reachable from every renderer origin — dev servers on any
